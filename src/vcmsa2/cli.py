@@ -45,6 +45,9 @@ def get_args(argv=None):
     a.add_argument("--min-anchor-frac", type=float, default=d.min_anchor_frac)
     a.add_argument("--match-threshold", type=float, default=d.match_threshold)
     a.add_argument("--merge-threshold", type=float, default=d.merge_threshold)
+    a.add_argument("--refine", choices=["full", "free", "none"], default=d.refine,
+                   help="leave-one-out refinement: re-place whole sequences (full), only non-anchor "
+                        "residues (free), or skip (default %(default)s)")
     a.add_argument("--refine-rounds", type=int, default=d.refine_rounds)
     a.add_argument("--smooth", type=int, default=d.smooth,
                    help="diagonal smoothing half-width when picking best hits (default %(default)s)")
@@ -102,7 +105,7 @@ def run_alignment(args, seqs, embs):
     t = time.time()
     params = Params(center=args.center, min_anchor_frac=args.min_anchor_frac,
                     match_threshold=args.match_threshold, merge_threshold=args.merge_threshold,
-                    refine_rounds=args.refine_rounds, smooth=args.smooth, zscore=args.zscore)
+                    refine_rounds=args.refine_rounds, refine=args.refine, smooth=args.smooth, zscore=args.zscore)
     rows = align(seqs, embs, params)
     log.info("aligned %d sequences into %d columns in %.1fs", len(seqs), len(rows[0]), time.time() - t)
     return rows

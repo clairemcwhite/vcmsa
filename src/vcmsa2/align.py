@@ -34,6 +34,7 @@ class Params:
     match_threshold: float = 0.0    # min cosine(residue, column centroid) to join a column
     merge_threshold: float = 0.2    # min cosine between centroids to merge adjacent columns
     refine_rounds: int = 2
+    refine: str = "full"            # leave-one-out refinement: "full", "free" or "none"
     smooth: int = 0                 # diagonal smoothing half-width for picking best hits
     zscore: bool = True             # z-score pairwise similarities before picking best hits
 
@@ -361,20 +362,56 @@ def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.nd
         col_of = column_index()
 
 
-def complete(order: list[Column], offsets: np.ndarray, X: np.ndarray, tau: float, rounds: int = 2):
+def processing_order(order: list[Column], offsets: np.ndarray, X: np.ndarray, seqs: Sequence[str]) -> list[int]:
+    """Order in which sequences are placed: best anchored first, independent of input order.
+
+    Key: fraction of the sequence's residues in anchor columns, then how well those residues
+    match their anchor centroids, then the sequence itself as a deterministic tie-break.
+    """
     n = len(offsets) - 1
-    for s in range(n):
+    frac, fit = np.zeros(n), np.zeros(n)
+    for c in order:
+        cen = c.centroid()
+        for s, g in c.members.items():
+            frac[s] += 1
+            fit[s] += float(X[g] @ cen)
+    fit = fit / np.maximum(frac, 1)
+    frac = frac / np.diff(offsets)
+    return sorted(range(n), key=lambda s: (-round(frac[s], 6), -round(fit[s], 6), seqs[s]))
+
+
+def _snapshot(order: list[Column]):
+    return [tuple(sorted(c.members.items())) for c in order]
+
+
+
+def complete(order: list[Column], offsets: np.ndarray, X: np.ndarray, tau: float, seqs: Sequence[str],
+             rounds: int = 2, refine: str = "full"):
+    """Place all unplaced residues, then refine by leave-one-out re-placement.
+
+    refine: "free" re-places each sequence's non-anchor residues; "full" re-places the whole
+    sequence (anchors included) against the other sequences' columns, which can also repair
+    wrongly ordered anchors; "none" skips refinement.
+    """
+    seq_order = processing_order(order, offsets, X, seqs)
+    anchored = {(s, g) for c in order for s, g in c.members.items()}
+    for s in seq_order:
         _place_runs(order, s, offsets[s + 1] - offsets[s], offsets[s], X, tau)
-    # Refinement: residues still alone in a column get another chance now that the
-    # columns created by later sequences exist.
-    for _ in range(rounds - 1):
-        for s in range(n):
-            singles = [c for c in order if len(c.members) == 1 and s in c.members]
-            if not singles:
-                continue
-            ids = {id(c) for c in singles}
-            order[:] = [c for c in order if id(c) not in ids]
+
+    if refine == "none":
+        return order
+    for r in range(rounds):
+        before = _snapshot(order)
+        for s in seq_order:
+            for c in order:
+                g = c.members.get(s)
+                if g is not None and (refine != "free" or (s, g) not in anchored):
+                    c.remove(s, X)
+            order[:] = [c for c in order if c.members]
             _place_runs(order, s, offsets[s + 1] - offsets[s], offsets[s], X, tau)
+        if _snapshot(order) == before:
+            log.debug("refinement converged after %d rounds", r + 1)
+            break
     return order
 
 
@@ -431,7 +468,7 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     log.info("%d anchor columns from %d candidates", len(anchors), len(cands))
 
     order = [Column(dict(m), X) for m in anchors]
-    order = complete(order, offsets, X, p.match_threshold, p.refine_rounds)
+    order = complete(order, offsets, X, p.match_threshold, seqs, p.refine_rounds, p.refine)
     order = merge_adjacent(order, X, p.merge_threshold)
     rows = to_rows(order, seqs, offsets)
     for s, r in enumerate(rows):

@@ -53,8 +53,12 @@ How it works:
    replaces the feedback-edge and cycle-removal heuristics in v1.
 5. **Completion.** Each unplaced run of residues is aligned by DP to the column centroids
    between its flanking columns. Residues with no positive match become new columns that later
-   sequences can join. This replaces v1's iterative gap-filling loop.
-6. **Merge.** Adjacent columns with disjoint sequences and similar centroids are merged.
+   sequences can join. This replaces v1's iterative gap-filling loop. Sequences are placed
+   best-anchored first, so the result does not depend on input order.
+6. **Refinement.** Each sequence in turn is removed and re-placed against the other sequences'
+   columns, until nothing changes (`--refine full`). Because anchors are re-placed too, this
+   repairs misordered anchor columns.
+7. **Merge.** Adjacent columns with disjoint sequences and similar centroids are merged.
 
 Not yet ported from v1: outlier sequence exclusion, sequence sub-grouping with mafft merging,
 attention-head selection, and PCA plots.
@@ -67,16 +71,17 @@ ESM++ features (same layers, per-layer normalisation).
 
 | | RV11 SP | RV11 TC | RV12 SP | RV12 TC |
 |---|---|---|---|---|
-| MAFFT L-INS-i 7.471 | 0.692 | 0.504 | **0.939** | **0.866** |
+| MAFFT L-INS-i 7.471 | 0.692 | 0.504 | **0.939** | 0.866 |
 | vcmsa v1 algorithm + ESM++ | 0.762 | 0.593 | 0.915 | 0.836 |
-| **vcmsa2** + ESM++ | **0.788** | **0.616** | 0.917 | 0.841 |
+| **vcmsa2** + ESM++ | **0.793** | **0.620** | 0.935 | **0.867** |
 
 ![Mean scores](benchmarks/figures/mean_scores.png)
 ![Per-case SP](benchmarks/figures/per_case_sp.png)
 
-Per-case wins/losses (|ΔSP| > 0.01) for vcmsa2: RV11 11/4 vs v1 and 25/4 vs MAFFT; RV12 3/2 vs v1 and 11/7 vs MAFFT.
+Per-case wins/losses (|ΔSP| > 0.01) for vcmsa2: RV11 14/6 vs v1 and 26/4 vs MAFFT; RV12 3/2 vs v1 and 12/4 vs MAFFT.
+Most of the RV12 gain over v1 comes from one set (BBS12020, SP 0.50 -> 1.00), where refinement repaired a misordered anchor.
 vcmsa2 parameters (layers, thresholds, z-scoring) were tuned on RV11, so RV12 is the less biased comparison.
-Alignment, not counting embedding, takes 0.5 s on average (max 1.8 s) per case on 1 CPU core.
+Alignment, not counting embedding, takes 1.0 s on average (max 3.1 s) per case on 1 CPU core.
 A synthetic 100 x 300 aa family aligns in ~8 s.
 
 Reproduce (BAliBASE 3 from https://www.lbgi.fr/balibase/):

@@ -161,3 +161,12 @@ def test_cli_scores_and_html(tmp_path):
     # an existing alignment can be re-scored without realigning
     main(["-i", str(tmp_path / "out.fa"), "--aligned", "--emb-in", str(npz), "--scores", str(tmp_path / "s2.tsv")])
     assert (tmp_path / "s2.tsv").read_text() == (tmp_path / "s.tsv").read_text()
+
+
+@pytest.mark.parametrize("refine", ["full", "free", "none"])
+def test_alignment_independent_of_input_order(refine):
+    seqs, embs, _ = synthetic_family(n_seqs=8, noise=0.6, seed=3)
+    rows = align(seqs, embs, Params(refine=refine))
+    perm = np.random.default_rng(1).permutation(len(seqs))
+    rows_p = align([seqs[i] for i in perm], [embs[i] for i in perm], Params(refine=refine))
+    assert [rows_p[list(perm).index(i)] for i in range(len(seqs))] == rows
