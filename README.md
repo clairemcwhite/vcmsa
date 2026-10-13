@@ -55,17 +55,26 @@ ESM++ features (same layers, per-layer normalisation).
 | vcmsa v1 algorithm + ESM++ | 0.762 | 0.593 | 0.915 | 0.836 |
 | **vcmsa2** + ESM++ | **0.788** | **0.616** | 0.917 | 0.841 |
 
+![Mean scores](benchmarks/figures/mean_scores.png)
+![Per-case SP](benchmarks/figures/per_case_sp.png)
+
 Per-case wins/losses (|ΔSP| > 0.01) for vcmsa2: RV11 11/4 vs v1 and 25/4 vs MAFFT; RV12 3/2 vs v1 and 11/7 vs MAFFT.
 vcmsa2 parameters (layers, thresholds, z-scoring) were tuned on RV11, so RV12 is the less biased comparison.
 Alignment, not counting embedding, takes 0.5 s on average (max 1.8 s) per case on 1 CPU core.
 A synthetic 100 x 300 aa family aligns in ~8 s.
 
-Reproduce:
+Reproduce (BAliBASE 3 from https://www.lbgi.fr/balibase/):
 ```bash
-python benchmarks/cache_embeddings.py emb/ BAliBASE/RV11/BBS110*.tfa     # all-layer cache
+PYTHONPATH=src python benchmarks/cache_embeddings.py emb/ BAliBASE/RV1[12]/BBS*.tfa   # all-layer cache
+for f in BAliBASE/RV1[12]/BBS*.tfa; do linsi --quiet $f > mafft_out/$(basename $f .tfa).fasta; done
 PYTHONPATH=src:benchmarks python benchmarks/run_bench.py emb/ BAliBASE/ --out v2_out/
-PYTHONPATH=src:benchmarks python benchmarks/compare.py BAliBASE/ mafft=mafft_out/ v2=v2_out/
+PYTHONPATH=src:benchmarks python benchmarks/compare.py BAliBASE/ mafft=mafft_out/ v2=v2_out/ > results.tsv
+python benchmarks/plot_results.py results.tsv figures/   # expects mafft, old and v2 columns
 ```
+
+Notes: the ESM++ model code is pinned to a revision that works with transformers 4.57
+(`--revision`). The newest revision needs a newer transformers. All numbers above are fp32 on CPU.
+On CUDA, embeddings are computed in bf16; this has not been benchmarked yet.
 
 
 [Project Github repo](https://github.com/clairemcwhite/vcmsa)
@@ -132,11 +141,7 @@ conda create --prefix vcmsa_env --file vcmsa/environment.txt
 
 conda activate vcmsa_env
 cd vcmsa
-python setup.py install
-#or 
-sudo python setup.py install
-#or 
-python setup.py install --user   
+pip install ".[legacy]"     # installs both vcmsa (v1, bin/vcmsa) and vcmsa2
 ```
 
 As this code is in development, please submit cases where vcmsa fails as a github Issue : [https://github.com/clairemcwhite/vcmsa/issues](https://github.com/clairemcwhite/vcmsa/issues)
