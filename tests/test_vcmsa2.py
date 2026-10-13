@@ -119,3 +119,45 @@ def test_merge_adjacent_never_overlaps():
     order = [Column({0: 0}, X), Column({1: 1}, X), Column({0: 2}, X)]
     merged = merge_adjacent(order, X, threshold=-1.0)
     assert sorted(g for c in merged for g in c.members.values()) == [0, 1, 2]
+
+
+def test_column_consistency_scores():
+    from vcmsa2.consistency import column_consistency
+
+    seqs, embs, truth = synthetic_family(seed=0)
+    rows = align(seqs, embs)
+    residue, column, count = column_consistency(rows, embs)
+    assert residue.shape == (len(rows), len(rows[0])) and column.shape == (len(rows[0]),)
+    assert (count == [sum(r[c] != "-" for r in rows) for c in range(len(rows[0]))]).all()
+    assert np.isnan(column[count < 2]).all() and not np.isnan(column[count >= 2]).any()
+    # Shuffling residues across columns must lower consistency
+    rng = np.random.default_rng(0)
+    shuffled = [embs[0][rng.permutation(len(embs[0]))]] + list(embs[1:])
+    assert np.nanmean(column_consistency(rows, shuffled)[1]) < np.nanmean(column)
+
+
+def test_column_consistency_rejects_mismatched_embeddings():
+    from vcmsa2.consistency import column_consistency
+
+    seqs, embs, _ = synthetic_family(n_seqs=3)
+    rows = align(seqs, embs)
+    with pytest.raises(ValueError):
+        column_consistency(rows, [embs[0][:-1]] + list(embs[1:]))
+
+
+def test_cli_scores_and_html(tmp_path):
+    from vcmsa2.cli import main
+
+    seqs, embs, _ = synthetic_family(n_seqs=4)
+    names = [f"s{i}" for i in range(4)]
+    fa = tmp_path / "in.fa"
+    fa.write_text("".join(f">{n}\n{s}\n" for n, s in zip(names, seqs)))
+    npz = tmp_path / "emb.npz"
+    np.savez(npz, names=np.array(names), seqs=np.array(seqs), *embs)
+    main(["-i", str(fa), "--emb-in", str(npz), "-o", str(tmp_path / "out.fa"),
+          "--scores", str(tmp_path / "s.tsv"), "--html", str(tmp_path / "v.html")])
+    assert (tmp_path / "s.tsv").read_text().startswith("column\tn_residues")
+    assert '"rows"' in (tmp_path / "v.html").read_text()
+    # an existing alignment can be re-scored without realigning
+    main(["-i", str(tmp_path / "out.fa"), "--aligned", "--emb-in", str(npz), "--scores", str(tmp_path / "s2.tsv")])
+    assert (tmp_path / "s2.tsv").read_text() == (tmp_path / "s.tsv").read_text()

@@ -22,6 +22,22 @@ vcmsa2 -i in.fasta -o out.aln -f clustal --emb-out in.emb.npz         # also cac
 vcmsa2 -i in.fasta -o out.aln --emb-in in.emb.npz                     # re-align without the model
 ```
 
+Column consistency scores and a coloured alignment view:
+
+```bash
+vcmsa2 -i in.fasta -o out.aln --scores out.scores.tsv --html out.html
+# score / view any existing alignment (e.g. MAFFT) with the same embeddings
+vcmsa2 -i mafft.fasta --aligned --emb-in in.emb.npz --scores mafft.scores.tsv --html mafft.html
+```
+
+- `--scores` writes one row per column: number of residues, occupancy, the mean pairwise
+  cosine similarity of the column's residue embeddings, and its lowest per-residue score.
+- `--html` writes a standalone page, viewable offline. Each residue is shaded by its mean
+  cosine to the other residues in its column, or by its column's score, and a bar track shows
+  each column's score. Hovering shows the values. The **relative** scale bins by the
+  alignment's own quantiles, to find weak columns. The **absolute** scale uses fixed cosine
+  bins, to compare alignments.
+
 How it works:
 
 1. **Embeddings.** Outputs of blocks 18-33 of the 36 ESM++ blocks (`--layers`, default `-20 ... -5`)

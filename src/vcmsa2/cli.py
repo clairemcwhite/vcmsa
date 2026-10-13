@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 
@@ -11,7 +12,9 @@ import numpy as np
 from . import __version__
 from .align import Params, align
 from .embed import DEFAULT_LAYERS, DEFAULT_MODEL, DEFAULT_REVISION
-from .io import format_clustal, format_fasta, read_fasta
+from .consistency import column_consistency, format_column_tsv
+from .embed import clean_sequence
+from .io import format_clustal, format_fasta, read_alignment_fasta, read_fasta
 
 log = logging.getLogger("vcmsa2")
 
@@ -19,8 +22,12 @@ log = logging.getLogger("vcmsa2")
 def get_args(argv=None):
     p = argparse.ArgumentParser(prog="vcmsa2", description="Vector-clustering multiple sequence alignment")
     p.add_argument("-i", "--in", dest="fasta", required=True, help="input FASTA of unaligned proteins")
-    p.add_argument("-o", "--out", required=True, help="output alignment ('-' for stdout)")
+    p.add_argument("-o", "--out", help="output alignment ('-' for stdout)")
     p.add_argument("-f", "--format", choices=["fasta", "clustal"], default="fasta")
+    p.add_argument("--scores", help="write per-column embedding consistency scores to this TSV")
+    p.add_argument("--html", help="write an HTML view of the alignment coloured by consistency")
+    p.add_argument("--aligned", action="store_true",
+                   help="input is already aligned (e.g. from MAFFT): only score it (--scores / --html)")
 
     e = p.add_argument_group("embeddings")
     e.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"HF model id or path (default {DEFAULT_MODEL})")
@@ -46,7 +53,10 @@ def get_args(argv=None):
 
     p.add_argument("-v", "--verbose", action="count", default=0)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if not (args.out or args.scores or args.html):
+        p.error("nothing to write: give at least one of -o, --scores, --html")
+    return args
 
 
 def load_embeddings(path, names, seqs):
@@ -60,7 +70,12 @@ def main(argv=None):
     args = get_args(argv)
     logging.basicConfig(level=[logging.WARNING, logging.INFO, logging.DEBUG][min(args.verbose, 2)],
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    names, seqs = read_fasta(args.fasta)
+    if args.aligned:
+        names, rows = read_alignment_fasta(args.fasta)
+        rows = ["".join(ch if ch.isalpha() else "-" for ch in r.upper()) for r in rows]
+        seqs = [clean_sequence(r) for r in rows]
+    else:
+        names, seqs = read_fasta(args.fasta)
     if not seqs:
         sys.exit(f"no sequences in {args.fasta}")
     if len(set(names)) != len(names):
@@ -78,19 +93,40 @@ def main(argv=None):
             np.savez(args.emb_out, names=np.array(names), seqs=np.array(seqs), *embs)
     log.info("embeddings ready in %.1fs", time.time() - t)
 
+    if not args.aligned:
+        rows = run_alignment(args, seqs, embs)
+    write_outputs(args, names, rows, embs)
+
+
+def run_alignment(args, seqs, embs):
     t = time.time()
     params = Params(center=args.center, min_anchor_frac=args.min_anchor_frac,
                     match_threshold=args.match_threshold, merge_threshold=args.merge_threshold,
                     refine_rounds=args.refine_rounds, smooth=args.smooth, zscore=args.zscore)
     rows = align(seqs, embs, params)
     log.info("aligned %d sequences into %d columns in %.1fs", len(seqs), len(rows[0]), time.time() - t)
+    return rows
 
-    text = (format_fasta if args.format == "fasta" else format_clustal)(names, rows)
-    if args.out == "-":
-        sys.stdout.write(text)
-    else:
-        with open(args.out, "w") as f:
-            f.write(text)
+
+def write_outputs(args, names, rows, embs):
+    if args.out:
+        text = (format_fasta if args.format == "fasta" else format_clustal)(names, rows)
+        if args.out == "-":
+            sys.stdout.write(text)
+        else:
+            with open(args.out, "w") as f:
+                f.write(text)
+    if args.scores or args.html:
+        residue, column, count = column_consistency(rows, embs, center=args.center)
+        if args.scores:
+            with open(args.scores, "w") as f:
+                f.write(format_column_tsv(column, count, residue, len(rows)))
+        if args.html:
+            from .view import alignment_html
+
+            title = os.path.basename(args.out if args.out and args.out != "-" else args.fasta)
+            with open(args.html, "w") as f:
+                f.write(alignment_html(names, rows, residue, column, count, title))
 
 
 if __name__ == "__main__":
