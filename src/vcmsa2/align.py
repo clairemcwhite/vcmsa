@@ -322,10 +322,13 @@ def _monotone_match(S):
 
 def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.ndarray, tau: float):
     """Place every unplaced residue of sequence s. Modifies `order` in place."""
+    def column_index():
+        """Column index of each placed residue of s."""
+        return {c.members[s] - offset: k for k, c in enumerate(order) if s in c.members}
+
+    col_of = column_index()
     pos = 0
     while pos < seq_len:
-        # column index of each placed residue of s (recomputed as columns get inserted)
-        col_of = {c.members[s] - offset: k for k, c in enumerate(order) if s in c.members}
         if pos in col_of:
             pos += 1
             continue
@@ -355,6 +358,7 @@ def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.nd
                 new_slice.append(Column({s: int(r)}, X))
         new_slice.extend(cands[k:])
         order[left + 1:right] = new_slice
+        col_of = column_index()
 
 
 def complete(order: list[Column], offsets: np.ndarray, X: np.ndarray, tau: float, rounds: int = 2):
