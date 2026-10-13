@@ -8,6 +8,65 @@ VcMSA uses protein language models to allow alignment of protein sets with conse
 
 This is an alpha version of the algorithm code that functions as a proof-of-concept, expect later optimization for speed and efficiency
 
+## vcmsa2 (alpha)
+
+`vcmsa2` is a rewrite of the alignment core (~400 lines in `src/vcmsa2/align.py`, replacing ~6k lines
+in `src/vcmsa` + `bin/vcmsa`) using ESM-C 600M embeddings via
+[ESM++ large](https://huggingface.co/Synthyra/ESMplusplus_large). The original pipeline is untouched in
+`src/vcmsa` / `bin/vcmsa`.
+
+```bash
+pip install .            # installs the `vcmsa2` command
+vcmsa2 -i example_files/LDLa.vie.20seqs.fasta -o LDLa.aln            # FASTA output
+vcmsa2 -i in.fasta -o out.aln -f clustal --emb-out in.emb.npz         # also cache embeddings
+vcmsa2 -i in.fasta -o out.aln --emb-in in.emb.npz                     # re-align without the model
+```
+
+How it works:
+
+1. **Embeddings.** Outputs of blocks 18-33 of the 36 ESM++ blocks (`--layers`, default `-20 ... -5`)
+   are layer-normalised individually and then concatenated. Raw hidden-state norms grow
+   ~80x with depth, so without per-layer normalisation the deepest layers dominate.
+   Features are then mean-centred over the input set and L2-normalised.
+2. **Anchors.** Reciprocal best hits between every pair of sequences, picked on row/column
+   z-scored cosine similarity. Each pair keeps only its heaviest co-linear (non-crossing) chain.
+3. **Columns.** The RBH graph is split into columns with at most one residue per sequence:
+   connected components, plus walktrap when a sequence appears twice. Only columns covering
+   more than half the sequences are kept.
+4. **Ordering.** Columns are accepted strongest-first if the column order stays acyclic. This
+   replaces the feedback-edge and cycle-removal heuristics in v1.
+5. **Completion.** Each unplaced run of residues is aligned by DP to the column centroids
+   between its flanking columns. Residues with no positive match become new columns that later
+   sequences can join. This replaces v1's iterative gap-filling loop.
+6. **Merge.** Adjacent columns with disjoint sequences and similar centroids are merged.
+
+Not yet ported from v1: outlier sequence exclusion, sequence sub-grouping with mafft merging,
+attention-head selection, and PCA plots.
+
+### Benchmark
+
+BAliBASE 3, all BBS sets with at most 2,700 residues in total (32 from RV11, 28 from RV12). Scores are
+SP and TC on reference core blocks (`benchmarks/score.py`). Both vcmsa versions were given identical
+ESM++ features (same layers, per-layer normalisation).
+
+| | RV11 SP | RV11 TC | RV12 SP | RV12 TC |
+|---|---|---|---|---|
+| MAFFT L-INS-i 7.471 | 0.692 | 0.504 | **0.939** | **0.866** |
+| vcmsa v1 algorithm + ESM++ | 0.762 | 0.593 | 0.915 | 0.836 |
+| **vcmsa2** + ESM++ | **0.788** | **0.616** | 0.917 | 0.841 |
+
+Per-case wins/losses (|ΔSP| > 0.01) for vcmsa2: RV11 11/4 vs v1 and 25/4 vs MAFFT; RV12 3/2 vs v1 and 11/7 vs MAFFT.
+vcmsa2 parameters (layers, thresholds, z-scoring) were tuned on RV11, so RV12 is the less biased comparison.
+Alignment, not counting embedding, takes 0.5 s on average (max 1.8 s) per case on 1 CPU core.
+A synthetic 100 x 300 aa family aligns in ~8 s.
+
+Reproduce:
+```bash
+python benchmarks/cache_embeddings.py emb/ BAliBASE/RV11/BBS110*.tfa     # all-layer cache
+PYTHONPATH=src:benchmarks python benchmarks/run_bench.py emb/ BAliBASE/ --out v2_out/
+PYTHONPATH=src:benchmarks python benchmarks/compare.py BAliBASE/ mafft=mafft_out/ v2=v2_out/
+```
+
 
 [Project Github repo](https://github.com/clairemcwhite/vcmsa)
 
