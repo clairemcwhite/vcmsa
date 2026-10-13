@@ -34,6 +34,8 @@ class Params:
     match_threshold: float = 0.0    # min cosine(residue, column centroid) to join a column
     merge_threshold: float = 0.2    # min cosine between centroids to merge adjacent columns
     refine_rounds: int = 2
+    smooth: int = 0                 # diagonal smoothing half-width for picking best hits
+    zscore: bool = True             # z-score pairwise similarities before picking best hits
 
 
 class Column:
@@ -90,8 +92,33 @@ def _heaviest_colinear(a, b, w):
     return keep
 
 
-def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True):
-    """Return arrays (g1, g2, weight) of RBH edges between all sequence pairs."""
+def diagonal_smooth(S: np.ndarray, k: int) -> np.ndarray:
+    """Average each cell with its +-k neighbours along the diagonal (zero padded)."""
+    if k <= 0:
+        return S
+    n, m = S.shape
+    P = np.zeros((n + 2 * k, m + 2 * k), dtype=S.dtype)
+    P[k:k + n, k:k + m] = S
+    out = np.zeros_like(S)
+    for d in range(-k, k + 1):
+        out += P[k + d:k + d + n, k + d:k + d + m]
+    return out / (2 * k + 1)
+
+
+def zscore_rows_cols(S: np.ndarray) -> np.ndarray:
+    """Average of row- and column-wise z-scores (signal enhancement as in EBA)."""
+    zr = (S - S.mean(1, keepdims=True)) / (S.std(1, keepdims=True) + 1e-9)
+    zc = (S - S.mean(0, keepdims=True)) / (S.std(0, keepdims=True) + 1e-9)
+    return (zr + zc) / 2
+
+
+def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True,
+                         smooth: int = 0, zscore: bool = False):
+    """Return arrays (g1, g2, weight) of RBH edges between all sequence pairs.
+
+    Best hits are picked on the (optionally z-scored and diagonally smoothed) similarity;
+    edge weights are always the raw cosine similarity.
+    """
     n = len(offsets) - 1
     g1s, g2s, ws = [], [], []
     for i in range(n):
@@ -99,8 +126,10 @@ def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = Tr
         S_all = Xi @ X[offsets[i + 1]:].T
         for j in range(i + 1, n):
             S = S_all[:, offsets[j] - offsets[i + 1]:offsets[j + 1] - offsets[i + 1]]
-            row_best = S.argmax(1)
-            col_best = S.argmax(0)
+            T = zscore_rows_cols(S) if zscore else S
+            T = diagonal_smooth(T, smooth)
+            row_best = T.argmax(1)
+            col_best = T.argmax(0)
             r = np.flatnonzero(col_best[row_best] == np.arange(len(row_best)))
             c = row_best[r]
             w = S[r, c]
@@ -391,7 +420,7 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     seq_of = np.repeat(np.arange(n), np.diff(offsets))
     pos_of = np.arange(len(X)) - offsets[seq_of]
 
-    edges = reciprocal_best_hits(X, offsets)
+    edges = reciprocal_best_hits(X, offsets, smooth=p.smooth, zscore=p.zscore)
     min_size = int(n * p.min_anchor_frac) + 1 if n > 2 else 2
     cands = candidate_columns(edges, len(X), seq_of, min_size)
     anchors = order_columns(cands, n, pos_of)

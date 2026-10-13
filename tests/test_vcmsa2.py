@@ -10,7 +10,8 @@ from vcmsa2.io import format_fasta, read_alignment_fasta, read_fasta
 AAS = "ACDEFGHIKLMNPQRSTVWY"
 
 
-def synthetic_family(n_seqs=6, n_cols=40, dim=64, noise=0.3, p_delete=0.15, n_insert=3, seed=0):
+def synthetic_family(n_seqs=6, n_cols=40, dim=64, noise=0.3, p_delete=0.15, n_insert=3, context=0.3,
+                     seed=0):
     """Sequences drawn from a shared set of columns, plus unique inserted residues.
 
     Each true column has its own random direction; residues are that direction plus noise,
@@ -24,7 +25,13 @@ def synthetic_family(n_seqs=6, n_cols=40, dim=64, noise=0.3, p_delete=0.15, n_in
         cols = [c for c in range(n_cols) if rng.random() > p_delete]
         for _ in range(n_insert):
             cols.insert(rng.integers(len(cols) + 1), -1)
-        vecs = [(col_vecs[c] if c >= 0 else rng.normal(size=dim)) + noise * rng.normal(size=dim) for c in cols]
+        own = np.array([(col_vecs[c] if c >= 0 else rng.normal(size=dim)) + noise * rng.normal(size=dim)
+                        for c in cols])
+        # Like PLM embeddings, each residue also carries some of its neighbours' signal
+        ctx = np.zeros_like(own)
+        ctx[1:] += own[:-1]
+        ctx[:-1] += own[1:]
+        vecs = own + context * ctx
         seqs.append("".join(rng.choice(list(AAS), len(cols))))
         embs.append(np.array(vecs, dtype=np.float32))
         truth.append(cols)
