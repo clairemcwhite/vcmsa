@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 class Params:
     center: bool = True             # subtract the per-feature mean over all residues
     min_anchor_frac: float = 0.5    # anchor columns must contain > this fraction of sequences
-    match_threshold: float = 0.2    # min cosine(residue, column centroid) to join a column
+    match_threshold: float = 0.0    # min cosine(residue, column centroid) to join a column
     merge_threshold: float = 0.2    # min cosine between centroids to merge adjacent columns
     refine_rounds: int = 2
 
@@ -358,7 +358,8 @@ def merge_adjacent(order: list[Column], X: np.ndarray, threshold: float) -> list
             if sim < threshold:
                 break
             a, b = order[k], order[k + 1]
-            if a is None or b is None:
+            # a may have absorbed its other neighbour earlier in this pass
+            if a is None or b is None or a.members.keys() & b.members.keys():
                 continue
             for s, g in b.members.items():
                 a.add(s, g, X)

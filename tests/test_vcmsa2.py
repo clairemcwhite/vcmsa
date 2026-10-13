@@ -2,7 +2,8 @@
 import numpy as np
 import pytest
 
-from vcmsa2.align import (OrderGraph, Params, _heaviest_colinear, _monotone_match, align,
+from vcmsa2.align import (Column, OrderGraph, Params, _heaviest_colinear, _monotone_match, align,
+                          merge_adjacent,
                           reciprocal_best_hits, prepare)
 from vcmsa2.io import format_fasta, read_alignment_fasta, read_fasta
 
@@ -103,3 +104,11 @@ def test_fasta_roundtrip(tmp_path):
     q = tmp_path / "b.fa"
     q.write_text(format_fasta(["x", "y"], ["AC-D", "ACED"]))
     assert read_alignment_fasta(q) == (["x", "y"], ["AC-D", "ACED"])
+
+
+def test_merge_adjacent_never_overlaps():
+    # Columns: {0} {1} {0}. Merging the pairs independently would put sequence 0 twice.
+    X = np.ones((3, 4), dtype=np.float32) / 2
+    order = [Column({0: 0}, X), Column({1: 1}, X), Column({0: 2}, X)]
+    merged = merge_adjacent(order, X, threshold=-1.0)
+    assert sorted(g for c in merged for g in c.members.values()) == [0, 1, 2]
