@@ -16,6 +16,7 @@ Pipeline
 from __future__ import annotations
 
 import bisect
+import itertools
 import logging
 from dataclasses import dataclass
 from typing import Sequence
@@ -55,6 +56,91 @@ class Column:
 
     def centroid(self) -> np.ndarray:
         return self.vsum / (np.linalg.norm(self.vsum) + 1e-9)
+
+    def member_cos(self, X: np.ndarray) -> list[float]:
+        """Cosine of each member residue (in `members` order) with the centroid."""
+        cen = self.centroid()
+        return [float(X[g] @ cen) for g in self.members.values()]
+
+    def cos(self, other: "Column") -> float:
+        return float(self.centroid() @ other.centroid())
+
+
+# Largest residue-by-residue similarity matrix kept for the completion steps (bytes).
+GRAM_MAX_BYTES = 1 << 30
+
+
+class Gram:
+    """Cosine similarities between all residues, kept from the anchor step.
+
+    G[a, b] = X[a] . X[b] for residues of different sequences and on the diagonal;
+    entries between two residues of the same sequence are not computed (zero) and never
+    read: a column holds at most one residue per sequence, and a residue is only scored
+    against columns its own sequence is not in.
+    """
+    __slots__ = ("G",)
+
+    def __init__(self, n_res: int):
+        self.G = np.zeros((n_res, n_res), dtype=np.float32)
+
+    @staticmethod
+    def fits(n_res: int) -> bool:
+        return n_res * n_res * 4 <= GRAM_MAX_BYTES
+
+    def scores(self, cols: list["GramColumn"], rows: slice) -> np.ndarray:
+        """Cosine of each residue in `rows` with each column's centroid, (len(rows), len(cols))."""
+        sizes = np.fromiter((len(c.members) for c in cols), dtype=np.intp, count=len(cols))
+        idx = np.fromiter(itertools.chain.from_iterable(c.members.values() for c in cols),
+                          dtype=np.intp, count=int(sizes.sum()))
+        starts = np.zeros(len(cols), dtype=np.intp)
+        np.cumsum(sizes[:-1], out=starts[1:])
+        sums = np.add.reduceat(self.G[rows][:, idx], starts, axis=1, dtype=np.float64)
+        return sums / np.fromiter((c.norm() for c in cols), dtype=np.float64, count=len(cols))
+
+
+class GramColumn:
+    """A column whose residue-vector sum is represented by its members and the Gram matrix.
+
+    sq = |sum of member vectors|^2 = sum of G over member pairs, updated on add/remove.
+    """
+    __slots__ = ("members", "sq", "gram")
+
+    def __init__(self, members: dict[int, int], gram: Gram):
+        self.members = members
+        self.gram = gram
+        idx = self._idx()
+        self.sq = float(gram.G[np.ix_(idx, idx)].sum(dtype=np.float64))
+
+    def _idx(self) -> np.ndarray:
+        return np.fromiter(self.members.values(), dtype=np.intp, count=len(self.members))
+
+    def _dot(self, g: int) -> float:
+        """X[g] . (sum of member vectors)."""
+        return float(self.gram.G[g, self._idx()].sum(dtype=np.float64))
+
+    def add(self, s: int, g: int, X=None):
+        self.sq += 2 * self._dot(g) + float(self.gram.G[g, g])
+        self.members[s] = g
+
+    def remove(self, s: int, X=None):
+        g = self.members.pop(s)
+        self.sq -= 2 * self._dot(g) + float(self.gram.G[g, g])
+
+    def norm(self) -> float:
+        return float(np.sqrt(max(self.sq, 0.0))) + 1e-9
+
+    def member_cos(self, X=None) -> list[float]:
+        idx = self._idx()
+        sums = self.gram.G[np.ix_(idx, idx)].sum(1, dtype=np.float64)
+        return (sums / self.norm()).tolist()
+
+    def cos(self, other: "GramColumn") -> float:
+        dot = self.gram.G[np.ix_(self._idx(), other._idx())].sum(dtype=np.float64)
+        return float(dot / (self.norm() * other.norm()))
+
+
+def _new_column(members: dict[int, int], X) -> "Column | GramColumn":
+    return GramColumn(members, X) if isinstance(X, Gram) else Column(members, X)
 
 
 # ---------------------------------------------------------------- 1. normalise
@@ -114,17 +200,23 @@ def zscore_rows_cols(S: np.ndarray) -> np.ndarray:
 
 
 def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True,
-                         smooth: int = 0, zscore: bool = False):
+                         smooth: int = 0, zscore: bool = False, gram: Gram | None = None):
     """Return arrays (g1, g2, weight) of RBH edges between all sequence pairs.
 
     Best hits are picked on the (optionally z-scored and diagonally smoothed) similarity;
-    edge weights are always the raw cosine similarity.
+    edge weights are always the raw cosine similarity. If `gram` is given, the pairwise
+    similarities are also stored in it (both triangles, plus the diagonal).
     """
     n = len(offsets) - 1
     g1s, g2s, ws = [], [], []
+    if gram is not None:
+        np.einsum("ij,ij->i", X, X, out=gram.G.reshape(-1)[::len(X) + 1])
     for i in range(n):
         Xi = X[offsets[i]:offsets[i + 1]]
         S_all = Xi @ X[offsets[i + 1]:].T
+        if gram is not None:
+            gram.G[offsets[i]:offsets[i + 1], offsets[i + 1]:] = S_all
+            gram.G[offsets[i + 1]:, offsets[i]:offsets[i + 1]] = S_all.T
         for j in range(i + 1, n):
             S = S_all[:, offsets[j] - offsets[i + 1]:offsets[j + 1] - offsets[i + 1]]
             T = zscore_rows_cols(S) if zscore else S
@@ -321,8 +413,11 @@ def _monotone_match(S):
     return match
 
 
-def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.ndarray, tau: float):
-    """Place every unplaced residue of sequence s. Modifies `order` in place."""
+def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X, tau: float):
+    """Place every unplaced residue of sequence s. Modifies `order` in place.
+
+    X is the residue matrix, or a Gram (then `order` holds GramColumns).
+    """
     def column_index():
         """Column index of each placed residue of s."""
         return {c.members[s] - offset: k for k, c in enumerate(order) if s in c.members}
@@ -341,7 +436,9 @@ def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.nd
         right = col_of.get(end, len(order))
         cands = order[left + 1:right]
         run = np.arange(start, end) + offset
-        if cands:
+        if cands and isinstance(X, Gram):
+            match = _monotone_match(X.scores(cands, slice(start + offset, end + offset)) - tau)
+        elif cands:
             C = np.stack([c.centroid() for c in cands])
             match = _monotone_match((X[run] @ C.T - tau).astype(np.float64))
         else:
@@ -356,13 +453,13 @@ def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X: np.nd
                 cands[m].add(s, int(r), X)
                 k = m + 1
             else:
-                new_slice.append(Column({s: int(r)}, X))
+                new_slice.append(_new_column({s: int(r)}, X))
         new_slice.extend(cands[k:])
         order[left + 1:right] = new_slice
         col_of = column_index()
 
 
-def processing_order(order: list[Column], offsets: np.ndarray, X: np.ndarray, seqs: Sequence[str]) -> list[int]:
+def processing_order(order: list[Column], offsets: np.ndarray, X, seqs: Sequence[str]) -> list[int]:
     """Order in which sequences are placed: best anchored first, independent of input order.
 
     Key: fraction of the sequence's residues in anchor columns, then how well those residues
@@ -371,10 +468,9 @@ def processing_order(order: list[Column], offsets: np.ndarray, X: np.ndarray, se
     n = len(offsets) - 1
     frac, fit = np.zeros(n), np.zeros(n)
     for c in order:
-        cen = c.centroid()
-        for s, g in c.members.items():
+        for s, f in zip(c.members, c.member_cos(X)):
             frac[s] += 1
-            fit[s] += float(X[g] @ cen)
+            fit[s] += f
     fit = fit / np.maximum(frac, 1)
     frac = frac / np.diff(offsets)
     return sorted(range(n), key=lambda s: (-round(frac[s], 6), -round(fit[s], 6), seqs[s]))
@@ -385,13 +481,14 @@ def _snapshot(order: list[Column]):
 
 
 
-def complete(order: list[Column], offsets: np.ndarray, X: np.ndarray, tau: float, seqs: Sequence[str],
+def complete(order: list[Column], offsets: np.ndarray, X, tau: float, seqs: Sequence[str],
              rounds: int = 2, refine: str = "full"):
     """Place all unplaced residues, then refine by leave-one-out re-placement.
 
     refine: "free" re-places each sequence's non-anchor residues; "full" re-places the whole
     sequence (anchors included) against the other sequences' columns, which can also repair
-    wrongly ordered anchors; "none" skips refinement.
+    wrongly ordered anchors; "none" skips refinement. X is the residue matrix, or a Gram
+    (then `order` holds GramColumns).
     """
     seq_order = processing_order(order, offsets, X, seqs)
     anchored = {(s, g) for c in order for s, g in c.members.items()}
@@ -417,11 +514,11 @@ def complete(order: list[Column], offsets: np.ndarray, X: np.ndarray, tau: float
 
 # ---------------------------------------------------------------- 6. merging
 
-def merge_adjacent(order: list[Column], X: np.ndarray, threshold: float) -> list[Column]:
+def merge_adjacent(order: list[Column], X, threshold: float) -> list[Column]:
     changed = True
     while changed:
         changed = False
-        sims = [(float(order[k].centroid() @ order[k + 1].centroid()), k)
+        sims = [(order[k].cos(order[k + 1]), k)
                 for k in range(len(order) - 1)
                 if not (order[k].members.keys() & order[k + 1].members.keys())]
         for sim, k in sorted(sims, reverse=True):
@@ -461,15 +558,18 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     seq_of = np.repeat(np.arange(n), np.diff(offsets))
     pos_of = np.arange(len(X)) - offsets[seq_of]
 
-    edges = reciprocal_best_hits(X, offsets, smooth=p.smooth, zscore=p.zscore)
+    # Keep the pairwise similarities for the completion steps when they fit in memory.
+    gram = Gram(len(X)) if Gram.fits(len(X)) else None
+    edges = reciprocal_best_hits(X, offsets, smooth=p.smooth, zscore=p.zscore, gram=gram)
     min_size = int(n * p.min_anchor_frac) + 1 if n > 2 else 2
     cands = candidate_columns(edges, len(X), seq_of, min_size)
     anchors = order_columns(cands, n, pos_of)
     log.info("%d anchor columns from %d candidates", len(anchors), len(cands))
 
-    order = [Column(dict(m), X) for m in anchors]
-    order = complete(order, offsets, X, p.match_threshold, seqs, p.refine_rounds, p.refine)
-    order = merge_adjacent(order, X, p.merge_threshold)
+    space = X if gram is None else gram
+    order = [_new_column(dict(m), space) for m in anchors]
+    order = complete(order, offsets, space, p.match_threshold, seqs, p.refine_rounds, p.refine)
+    order = merge_adjacent(order, space, p.merge_threshold)
     rows = to_rows(order, seqs, offsets)
     for s, r in enumerate(rows):
         assert r.replace("-", "") == seqs[s]
