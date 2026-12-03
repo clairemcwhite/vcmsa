@@ -145,13 +145,72 @@ def _new_column(members: dict[int, int], X) -> "Column | GramColumn":
 
 # ---------------------------------------------------------------- 1. normalise
 
-def prepare(embs: Sequence[np.ndarray], center: bool = True):
-    X = np.concatenate(embs).astype(np.float32)
-    if center:
-        X -= X.mean(0)
-    X /= np.linalg.norm(X, axis=1, keepdims=True) + 1e-9
+@numba.njit(cache=True)
+def _add_rows(acc, e):
+    """acc[j] += e[i, j] for each row i in order: numpy's float32 column sum, row by row."""
+    for i in range(e.shape[0]):
+        for j in range(e.shape[1]):
+            acc[j] += e[i, j]
+
+
+def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | None = None):
+    """Centre (optionally) and L2-normalise every residue vector into one float32 X.
+
+    Float32 embeddings are read twice and X written once: the column sums (only when
+    centring), then per row block of about 1 MiB the centred copy, its row norms and the
+    divide while the block is in cache. The column sums add the rows in order from zero in
+    float32 and divide by the row count, as X.mean(0) does, and each row's sum of squares
+    is np.add.reduce over the row, as in np.linalg.norm, so X is the same to the bit as
+    centring and normalising the concatenation. Other inputs are concatenated to float32
+    first. If `diag` is given, it receives each row's X[i] . X[i] (np.einsum, as in
+    reciprocal_best_hits) while the row is in cache.
+    """
     lens = np.array([len(e) for e in embs])
     offsets = np.concatenate([[0], np.cumsum(lens)])
+    if len(embs) and all(isinstance(e, np.ndarray) and e.dtype == np.float32 and e.ndim == 2
+                         and e.shape[1] == embs[0].shape[1] for e in embs):
+        srcs = list(embs)
+        X = np.empty((int(offsets[-1]), embs[0].shape[1]), dtype=np.float32)
+    else:
+        X = np.concatenate(embs, dtype=np.float32)
+        srcs = [X]
+    n, d = X.shape
+    mu = None
+    if center:
+        if n == 0:
+            mu = X.mean(0)
+        else:
+            mu = np.zeros(d, dtype=np.float32)
+            for e in srcs:
+                _add_rows(mu, e)
+            np.true_divide(mu, np.intp(n), out=mu, casting="unsafe")
+    step = max(1, (1 << 20) // (4 * max(d, 1)))
+    buf = np.empty((min(step, max(n, 1)), d), dtype=np.float32)
+    # np.einsum takes another summation path for a single row than for two or more,
+    # so the diagonal is written over spans of at least two rows, as over all of X.
+    A = dstart = 0
+    for e in srcs:
+        for a in range(0, len(e), step):
+            src = e[a:a + step]
+            B = A + len(src)
+            blk = X[A:B]
+            if mu is not None:
+                np.subtract(src, mu, out=blk)
+            elif e is not X:
+                blk[...] = src
+            b = buf[:len(blk)]
+            np.square(blk, out=b)
+            nrm = np.sqrt(np.add.reduce(b, axis=1, keepdims=True))
+            nrm += 1e-9
+            blk /= nrm
+            if diag is not None and B - dstart >= 2:
+                span = X[dstart:B]
+                np.einsum("ij,ij->i", span, span, out=diag[dstart:B])
+                dstart = B
+            A = B
+    if diag is not None and dstart < n:
+        s = dstart - 1 if n >= 2 else dstart
+        np.einsum("ij,ij->i", X[s:n], X[s:n], out=diag[s:n])
     return X, offsets
 
 
@@ -238,18 +297,21 @@ def _fill_upper_blocks(X: np.ndarray, offsets: np.ndarray, G: np.ndarray) -> Non
 
 
 def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True,
-                         smooth: int = 0, zscore: bool = False, gram: Gram | None = None):
+                         smooth: int = 0, zscore: bool = False, gram: Gram | None = None,
+                         fill_diag: bool = True):
     """Return arrays (g1, g2, weight) of RBH edges between all sequence pairs.
 
     Best hits are picked on the (optionally z-scored and diagonally smoothed) similarity;
     edge weights are always the raw cosine similarity. If `gram` is given, the pairwise
-    similarities are also stored in it (both triangles, plus the diagonal).
+    similarities are also stored in it (both triangles, plus the diagonal unless
+    `fill_diag` is false because prepare already wrote it).
     """
     n = len(offsets) - 1
     g1s, g2s, ws = [], [], []
     if gram is not None:
         G = gram.G
-        np.einsum("ij,ij->i", X, X, out=G.reshape(-1)[::len(X) + 1])
+        if fill_diag:
+            np.einsum("ij,ij->i", X, X, out=G.reshape(-1)[::len(X) + 1])
         _fill_upper_blocks(X, offsets, G)
         for i in range(n - 1):
             G[offsets[i + 1]:, offsets[i]:offsets[i + 1]] = \
@@ -1027,13 +1089,17 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     if n == 1:
         return [seqs[0]]
 
-    X, offsets = prepare(embs, p.center)
+    # Keep the pairwise similarities for the completion steps when they fit in memory;
+    # prepare writes the Gram diagonal while each block of X is in cache.
+    n_res = sum(len(e) for e in embs)
+    gram = Gram(n_res) if Gram.fits(n_res) else None
+    diag = None if gram is None else gram.G.reshape(-1)[::n_res + 1]
+    X, offsets = prepare(embs, p.center, diag=diag)
     seq_of = np.repeat(np.arange(n), np.diff(offsets))
     pos_of = np.arange(len(X)) - offsets[seq_of]
 
-    # Keep the pairwise similarities for the completion steps when they fit in memory.
-    gram = Gram(len(X)) if Gram.fits(len(X)) else None
-    edges = reciprocal_best_hits(X, offsets, smooth=p.smooth, zscore=p.zscore, gram=gram)
+    edges = reciprocal_best_hits(X, offsets, smooth=p.smooth, zscore=p.zscore, gram=gram,
+                                 fill_diag=diag is None)
     min_size = int(n * p.min_anchor_frac) + 1 if n > 2 else 2
     cands = candidate_columns(edges, len(X), seq_of, min_size)
     anchors = order_columns(cands, n, pos_of)
