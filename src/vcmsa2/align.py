@@ -193,10 +193,27 @@ def diagonal_smooth(S: np.ndarray, k: int) -> np.ndarray:
 
 
 def zscore_rows_cols(S: np.ndarray) -> np.ndarray:
-    """Average of row- and column-wise z-scores (signal enhancement as in EBA)."""
-    zr = (S - S.mean(1, keepdims=True)) / (S.std(1, keepdims=True) + 1e-9)
-    zc = (S - S.mean(0, keepdims=True)) / (S.std(0, keepdims=True) + 1e-9)
-    return (zr + zc) / 2
+    """Average of row- and column-wise z-scores (signal enhancement as in EBA).
+
+    Each axis's deviation from its mean is computed once and reused for the standard
+    deviation, in the same operations and order as numpy's own std (sum / n, subtract,
+    square, sum / n, sqrt), so the result is bit-identical to S.std.
+    """
+    zr = _zscore_axis(S, 1)
+    zr += _zscore_axis(S, 0)
+    zr /= 2
+    return zr
+
+
+def _zscore_axis(S: np.ndarray, axis: int) -> np.ndarray:
+    """(S - mean) / (std + 1e-9) along `axis`, as a new array."""
+    d = S - S.mean(axis, keepdims=True)
+    var = np.add.reduce(np.square(d), axis=axis, keepdims=True)
+    np.true_divide(var, np.intp(S.shape[axis]), out=var, casting="unsafe")
+    np.sqrt(var, out=var)
+    var += 1e-9
+    d /= var
+    return d
 
 
 def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True,
