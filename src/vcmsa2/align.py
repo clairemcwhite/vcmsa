@@ -193,6 +193,39 @@ def _sketch(e: np.ndarray, k: int) -> np.ndarray:
     return out
 
 
+@numba.njit(cache=True)
+def _sketch_into(e, signs, out, acc, center):
+    """_sketch of float32 e written into out (rows of X), one row at a time while it is in cache.
+
+    Each output element adds its terms in increasing f in float32, as _sketch does, so out is
+    the same to the bit. With `center`, acc[j] += out[i, j] for each row i in order, as
+    _add_rows does over the sketched rows.
+    """
+    n, d = e.shape
+    k = out.shape[1]
+    w0 = min(k, d)
+    for i in range(n):
+        ei = e[i]
+        oi = out[i]
+        for j in range(w0):
+            oi[j] = ei[j] * signs[j]
+        for j in range(w0, k):
+            oi[j] = 0.0
+        # Loops over 1-d slices, so each inner loop indexes from zero and vectorizes.
+        j0 = k
+        while j0 < d:
+            w = min(k, d - j0)
+            x = ei[j0:j0 + w]
+            sg = signs[j0:j0 + w]
+            o = oi[:w]
+            for j in range(w):
+                o[j] += x[j] * sg[j]
+            j0 += k
+        if center:
+            for j in range(k):
+                acc[j] += oi[j]
+
+
 def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | None = None,
             sketch_dim: int = 0):
     """Centre (optionally) and L2-normalise every residue vector into one float32 X.
@@ -208,22 +241,39 @@ def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | 
     are wider than it, each residue is first reduced to `sketch_dim` features by `_sketch`,
     and the centring and normalising happen in that width.
     """
+    fused = False
     if sketch_dim > 0 and len(embs) and all(np.ndim(e) == 2 for e in embs):
         widths = {np.shape(e)[1] for e in embs}
         if len(widths) == 1 and widths.pop() > sketch_dim:
-            embs = [_sketch(e, sketch_dim) for e in embs]
+            if all(isinstance(e, np.ndarray) and e.dtype == np.float32 for e in embs):
+                fused = True
+            else:
+                embs = [_sketch(e, sketch_dim) for e in embs]
     lens = np.array([len(e) for e in embs])
     offsets = np.concatenate([[0], np.cumsum(lens)])
-    if len(embs) and all(isinstance(e, np.ndarray) and e.dtype == np.float32 and e.ndim == 2
-                         and e.shape[1] == embs[0].shape[1] for e in embs):
+    mu = None
+    if fused:
+        # Sketch each source straight into X (and its column sums), then centre and
+        # normalise X in place, in the sketched width.
+        X = np.empty((int(offsets[-1]), sketch_dim), dtype=np.float32)
+        srcs = [X]
+        signs = _sketch_signs(embs[0].shape[1])
+        acc = np.zeros(sketch_dim, dtype=np.float32)
+        for e, a, b in zip(embs, offsets[:-1], offsets[1:]):
+            _sketch_into(e, signs, X[a:b], acc, center)
+        if center:
+            mu = X.mean(0) if len(X) == 0 else acc
+            if len(X):
+                np.true_divide(mu, np.intp(len(X)), out=mu, casting="unsafe")
+    elif len(embs) and all(isinstance(e, np.ndarray) and e.dtype == np.float32 and e.ndim == 2
+                           and e.shape[1] == embs[0].shape[1] for e in embs):
         srcs = list(embs)
         X = np.empty((int(offsets[-1]), embs[0].shape[1]), dtype=np.float32)
     else:
         X = np.concatenate(embs, dtype=np.float32)
         srcs = [X]
     n, d = X.shape
-    mu = None
-    if center:
+    if center and not fused:
         if n == 0:
             mu = X.mean(0)
         else:
