@@ -16,6 +16,7 @@ Pipeline
 from __future__ import annotations
 
 import bisect
+import functools
 import itertools
 import logging
 from dataclasses import dataclass
@@ -28,6 +29,11 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
+# Default width that wider embeddings are reduced to by a signed count sketch (Params.sketch_dim).
+SKETCH_DIM = 1152
+_SKETCH_SEED = 20261202
+
+
 @dataclass
 class Params:
     center: bool = True             # subtract the per-feature mean over all residues
@@ -38,6 +44,7 @@ class Params:
     refine: str = "full"            # leave-one-out refinement: "full", "free" or "none"
     smooth: int = 0                 # diagonal smoothing half-width for picking best hits
     zscore: bool = True             # z-score pairwise similarities before picking best hits
+    sketch_dim: int = SKETCH_DIM    # embeddings wider than this are count-sketched to it; 0 = exact
 
 
 class Column:
@@ -153,7 +160,41 @@ def _add_rows(acc, e):
             acc[j] += e[i, j]
 
 
-def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | None = None):
+@functools.lru_cache(maxsize=8)
+def _sketch_signs(d: int) -> np.ndarray:
+    """Fixed +-1 sign per input feature (PCG64 with a fixed seed: the same on every platform)."""
+    rng = np.random.default_rng(_SKETCH_SEED)
+    return (1 - 2 * rng.integers(0, 2, size=d)).astype(np.float32)
+
+
+def _sketch(e: np.ndarray, k: int) -> np.ndarray:
+    """Signed count sketch of the columns of e to k: out[:, j] = sum over f = j mod k of sign[f] e[:, f].
+
+    Linear in each row and independent of every other row, so inner products are kept in
+    expectation and the result does not depend on the order of residues or sequences. Each
+    output element adds its terms in increasing f, in float32.
+    """
+    e = np.asarray(e)
+    n, d = e.shape
+    signs = _sketch_signs(d)
+    out = np.empty((n, k), dtype=np.float32)
+    rows = max(1, (1 << 18) // max(k, 1))       # a block of out and tmp of about 1 MiB each
+    tmp = np.empty((min(rows, max(n, 1)), k), dtype=np.float32)
+    for a in range(0, n, rows):
+        o = out[a:a + rows]
+        w = min(k, d)
+        o[:, w:] = 0
+        np.multiply(e[a:a + rows, :w], signs[:w], out=o[:, :w], casting="unsafe")
+        t = tmp[:len(o)]
+        for j in range(k, d, k):
+            w = min(k, d - j)
+            np.multiply(e[a:a + rows, j:j + w], signs[j:j + w], out=t[:, :w], casting="unsafe")
+            o[:, :w] += t[:, :w]
+    return out
+
+
+def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | None = None,
+            sketch_dim: int = 0):
     """Centre (optionally) and L2-normalise every residue vector into one float32 X.
 
     Float32 embeddings are read twice and X written once: the column sums (only when
@@ -163,8 +204,14 @@ def prepare(embs: Sequence[np.ndarray], center: bool = True, diag: np.ndarray | 
     is np.add.reduce over the row, as in np.linalg.norm, so X is the same to the bit as
     centring and normalising the concatenation. Other inputs are concatenated to float32
     first. If `diag` is given, it receives each row's X[i] . X[i] (np.einsum, as in
-    reciprocal_best_hits) while the row is in cache.
+    reciprocal_best_hits) while the row is in cache. If `sketch_dim` > 0 and the embeddings
+    are wider than it, each residue is first reduced to `sketch_dim` features by `_sketch`,
+    and the centring and normalising happen in that width.
     """
+    if sketch_dim > 0 and len(embs) and all(np.ndim(e) == 2 for e in embs):
+        widths = {np.shape(e)[1] for e in embs}
+        if len(widths) == 1 and widths.pop() > sketch_dim:
+            embs = [_sketch(e, sketch_dim) for e in embs]
     lens = np.array([len(e) for e in embs])
     offsets = np.concatenate([[0], np.cumsum(lens)])
     if len(embs) and all(isinstance(e, np.ndarray) and e.dtype == np.float32 and e.ndim == 2
@@ -1094,7 +1141,7 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     n_res = sum(len(e) for e in embs)
     gram = Gram(n_res) if Gram.fits(n_res) else None
     diag = None if gram is None else gram.G.reshape(-1)[::n_res + 1]
-    X, offsets = prepare(embs, p.center, diag=diag)
+    X, offsets = prepare(embs, p.center, diag=diag, sketch_dim=p.sketch_dim)
     seq_of = np.repeat(np.arange(n), np.diff(offsets))
     pos_of = np.arange(len(X)) - offsets[seq_of]
 
