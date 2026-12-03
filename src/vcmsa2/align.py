@@ -991,9 +991,10 @@ def _gram_dot(G, g, mem, seqs_in, size, c):
 
 
 @numba.njit(cache=True)
-def _gram_remove(G, mem, seqs_in, size, sq, order, n_order, s, anchored, full):
+def _gram_remove(G, mem, seqs_in, size, sq, order, n_order, s, anchored, full, X, V, use_v):
     """Take sequence s out of every column (only its non-anchor residues unless `full`),
-    then drop emptied columns. Returns the new number of columns."""
+    then drop emptied columns. Returns the new number of columns. With `use_v`, V[c] (the
+    sum of column c's member rows of X) loses the removed row."""
     k2 = 0
     for k in range(n_order):
         c = order[k]
@@ -1008,6 +1009,9 @@ def _gram_remove(G, mem, seqs_in, size, sq, order, n_order, s, anchored, full):
             size[c] = n - 1
             mem[c, s] = -1
             sq[c] -= 2.0 * _gram_dot(G, g, mem, seqs_in, size, c) + np.float64(G[g, g])
+            if use_v:
+                for d in range(V.shape[1]):
+                    V[c, d] -= X[g, d]
         if size[c] > 0:
             order[k2] = c
             k2 += 1
@@ -1015,10 +1019,14 @@ def _gram_remove(G, mem, seqs_in, size, sq, order, n_order, s, anchored, full):
 
 
 @numba.njit(cache=True)
-def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, offset, tau, buf):
+def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, offset, tau, buf,
+                X, V, use_v, S_all, use_s):
     """_place_runs on the flat arrays: place every unplaced residue of sequence s.
 
     Returns (n_order, n_used); new columns take slots n_used, n_used + 1, ...
+    With `use_s`, s has no placed residue and S_all (seq_len, n_order) holds the scores of its
+    one run against every column, already computed from the column sums V; otherwise the
+    scores are summed from the members' Gram rows. With `use_v`, V is kept up to date.
     """
     acc = np.empty(max(seq_len, 1))
     col_of = np.full(seq_len, -1, np.int64)
@@ -1040,7 +1048,9 @@ def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, o
         ncand = right - left - 1
         L = end - start
         r0 = offset + start
-        if ncand > 0:
+        if ncand > 0 and use_s:
+            match = _monotone_match(S_all)
+        elif ncand > 0:
             # Gram.scores: G's cross-sequence blocks are exact transposes, so row h of a
             # member gives G[r, h] for every residue r of the run, read contiguously.
             S = np.empty((L, ncand))
@@ -1072,6 +1082,9 @@ def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, o
                     nb += 1
                 c = order[left + 1 + m]
                 sq[c] += 2.0 * _gram_dot(G, r, mem, seqs_in, size, c) + np.float64(G[r, r])
+                if use_v:
+                    for d in range(V.shape[1]):
+                        V[c, d] += X[r, d]
                 mem[c, s] = r
                 seqs_in[c, size[c]] = s
                 size[c] += 1
@@ -1083,6 +1096,9 @@ def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, o
                 seqs_in[c, 0] = s
                 size[c] = 1
                 sq[c] = np.float64(G[r, r])
+                if use_v:
+                    for d in range(V.shape[1]):
+                        V[c, d] = X[r, d]
                 buf[nb] = c
                 nb += 1
         for q in range(kk, ncand):
@@ -1151,18 +1167,53 @@ def _order_by_fit(frac: np.ndarray, fit: np.ndarray, offsets: np.ndarray,
     return sorted(range(len(frac)), key=lambda s: (-round(frac[s], 6), -round(fit[s], 6), seqs[s]))
 
 
+@numba.njit(cache=True)
+def _column_sums(X, mem, seqs_in, size, n_cols, V):
+    """V[c] = the sum of column c's member rows of X, for columns 0..n_cols-1."""
+    for c in range(n_cols):
+        for d in range(V.shape[1]):
+            V[c, d] = 0.0
+        for p in range(size[c]):
+            g = mem[c, seqs_in[c, p]]
+            for d in range(V.shape[1]):
+                V[c, d] += X[g, d]
+
+
 def _gram_complete_flat(G, mem, seqs_in, size, sq, anchored, n_init, offsets, tau,
-                        seq_order, rounds, refine):
-    """complete() after processing_order on the flat arrays; returns (cols, n_order)."""
+                        seq_order, rounds, refine, X=None):
+    """complete() after processing_order on the flat arrays; returns (cols, n_order).
+
+    Given the residue matrix X, a sequence with no placed residue is scored against every
+    column as one product of its rows with the columns' member sums V (one k-wide dot per
+    residue and column, whatever the member count), in place of summing one Gram row segment
+    per member. V takes len(size) x k floats, so it is kept only when that is no more than the
+    Gram's n_res x n_res.
+    """
     cap = len(size)
     cols = np.empty(cap, dtype=np.int64)
     cols[:n_init] = np.arange(n_init)
     buf = np.empty(cap, dtype=np.int64)
     n_order = n_used = n_init
+    n_res = int(offsets[-1])
+    use_v = X is not None and cap * X.shape[1] <= n_res * n_res
+    if use_v:
+        X = np.ascontiguousarray(X, dtype=np.float32)
+        V = np.empty((cap, X.shape[1]), dtype=np.float32)
+        _column_sums(X, mem, seqs_in, size, n_init, V)
+    else:
+        X = V = np.zeros((1, 1), dtype=np.float32)
+    no_s = np.zeros((1, 1))
 
     def place(s):
-        return _gram_place(G, mem, seqs_in, size, sq, cols, n_order, n_used, s,
-                           int(offsets[s + 1] - offsets[s]), int(offsets[s]), float(tau), buf)
+        L, off = int(offsets[s + 1] - offsets[s]), int(offsets[s])
+        S_all, use_s = no_s, False
+        if use_v and n_order > 0 and not (mem[cols[:n_order], s] >= 0).any():
+            c = cols[:n_order]
+            nrm = np.sqrt(np.maximum(sq[c], 0.0)) + 1e-9
+            S_all = (X[off:off + L] @ V[c].T) / nrm - tau
+            use_s = True
+        return _gram_place(G, mem, seqs_in, size, sq, cols, n_order, n_used, s, L, off,
+                           float(tau), buf, X, V, use_v, S_all, use_s)
 
     for s in seq_order:
         n_order, n_used = place(s)
@@ -1171,7 +1222,8 @@ def _gram_complete_flat(G, mem, seqs_in, size, sq, anchored, n_init, offsets, ta
         for r in range(rounds):
             before = mem[cols[:n_order]]
             for s in seq_order:
-                n_order = _gram_remove(G, mem, seqs_in, size, sq, cols, n_order, s, anchored, full)
+                n_order = _gram_remove(G, mem, seqs_in, size, sq, cols, n_order, s, anchored, full,
+                                       X, V, use_v)
                 n_order, n_used = place(s)
             if np.array_equal(mem[cols[:n_order]], before):
                 log.debug("refinement converged after %d rounds", r + 1)
@@ -1267,7 +1319,7 @@ def _gram_merge(G, mem, seqs_in, size, sq, cols, n_order, threshold):
 
 
 def _align_gram(anchors: list[dict[int, int]], offsets: np.ndarray, gram: Gram, p: "Params",
-                seqs: Sequence[str]) -> list["GramColumn"]:
+                seqs: Sequence[str], X: np.ndarray | None = None) -> list["GramColumn"]:
     """complete() and merge_adjacent() on the Gram path, with the columns kept as flat arrays
     from the anchors to the merged result; GramColumns are built for the final columns only."""
     n = len(offsets) - 1
@@ -1278,7 +1330,7 @@ def _align_gram(anchors: list[dict[int, int]], offsets: np.ndarray, gram: Gram, 
     _gram_col_stats(gram.G, mem, seqs_in, size, len(anchors), sq, frac, fit)
     seq_order = _order_by_fit(frac, fit, offsets, seqs)
     cols, n_order = _gram_complete_flat(gram.G, mem, seqs_in, size, sq, anchored, len(anchors),
-                                        offsets, p.match_threshold, seq_order, rounds, refine)
+                                        offsets, p.match_threshold, seq_order, rounds, refine, X)
     n_order = _gram_merge(gram.G, mem, seqs_in, size, sq, cols, n_order, float(p.merge_threshold))
     return _gram_columns(gram, mem, seqs_in, size, sq, cols, n_order)
 
@@ -1402,7 +1454,7 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
         order = complete(order, offsets, X, p.match_threshold, seqs, p.refine_rounds, p.refine)
         order = merge_adjacent(order, X, p.merge_threshold)
     else:
-        order = _align_gram([dict(m) for m in anchors], offsets, gram, p, seqs)
+        order = _align_gram([dict(m) for m in anchors], offsets, gram, p, seqs, X)
     rows = to_rows(order, seqs, offsets)
     for s, r in enumerate(rows):
         assert r.replace("-", "") == seqs[s]
