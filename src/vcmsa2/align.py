@@ -309,13 +309,28 @@ def candidate_columns(edges, n_res: int, seq_of: np.ndarray, min_size: int):
 # ---------------------------------------------------------------- 4. ordering
 
 class OrderGraph:
-    """Columns accepted so far; each sequence induces a chain over the columns it is in."""
+    """Columns accepted so far; each sequence induces a chain over the columns it is in.
+
+    Every accepted column also carries a label, and the labels are a topological order of
+    the graph (Pearce-Kelly dynamic topological ordering): a candidate whose predecessors
+    are all labelled below its successors cannot close a cycle and is accepted at once;
+    otherwise only the columns labelled between the two are searched, and are relabelled
+    when the candidate is accepted. The decisions are those of a full reachability search.
+    """
+
+    _GAP = 1 << 30
 
     def __init__(self, n_seqs: int, pos_of: np.ndarray):
         self.pos_of = pos_of
         self.cols: list[dict[int, int]] = []
         self.chain_pos = [[] for _ in range(n_seqs)]   # sorted residue positions per sequence
         self.chain_col = [[] for _ in range(n_seqs)]   # matching column ids
+        self.lab: list[int] = []        # label per column id, a topological order
+        self.labels: list[int] = []     # every label, sorted
+        # A residue position shared by two columns of one chain breaks the one-step
+        # neighbour graph the labels rely on: from then on, every candidate takes the
+        # full search.
+        self._labelled = True
 
     def _neighbours(self, members, after: bool, strict: bool = False):
         """Nearest accepted column before/after each member in its sequence's chain.
@@ -338,7 +353,108 @@ class OrderGraph:
     def _successors(self, cid):
         return self._neighbours(self.cols[cid], after=True, strict=True)
 
+    def _step(self, cid: int, k_off: int):
+        """Columns next to `cid` in each of its chains: k_off=1 after it, -1 before it."""
+        out = []
+        pos_of = self.pos_of
+        for s, g in self.cols[cid].items():
+            chain = self.chain_pos[s]
+            k = bisect.bisect_left(chain, pos_of[g]) + k_off
+            if 0 <= k < len(chain):
+                out.append(self.chain_col[s][k])
+        return out
+
+    def _new_label(self, i: int) -> int:
+        """A fresh label between labels[i - 1] and labels[i], inserted at index i."""
+        L = self.labels
+        if not L:
+            v = 0
+        else:
+            gap = self._GAP
+            lo = L[i - 1] if i > 0 else L[0] - 2 * gap
+            hi = L[i] if i < len(L) else L[-1] + 2 * gap
+            if hi - lo < 2:
+                # Out of room: spread every label out again, keeping their order.
+                for r, c in enumerate(sorted(range(len(self.lab)), key=self.lab.__getitem__)):
+                    self.lab[c] = r * gap
+                L[:] = [r * gap for r in range(len(L))]
+                lo = L[i - 1] if i > 0 else L[0] - 2 * gap
+                hi = L[i] if i < len(L) else L[-1] + 2 * gap
+            v = (lo + hi) // 2
+        L.insert(i, v)
+        return v
+
+    def _insert(self, members: dict[int, int], keys) -> int:
+        cid = len(self.cols)
+        self.cols.append(members)
+        for (s, g), k in zip(members.items(), keys):
+            self.chain_pos[s].insert(k, self.pos_of[g])
+            self.chain_col[s].insert(k, cid)
+        return cid
+
     def try_add(self, members: dict[int, int]) -> bool:
+        if not self._labelled:
+            return self._try_add_search(members)
+        pos_of, lab = self.pos_of, self.lab
+        preds, succs, keys = set(), set(), []
+        for s, g in members.items():
+            chain = self.chain_pos[s]
+            p = pos_of[g]
+            k = bisect.bisect_left(chain, p)
+            if k < len(chain):
+                if chain[k] == p:
+                    self._labelled = False
+                    return self._try_add_search(members)
+                succs.add(self.chain_col[s][k])
+            if k > 0:
+                preds.add(self.chain_col[s][k - 1])
+            keys.append(k)
+        if preds & succs:
+            return False
+        ub = max(lab[c] for c in preds) if preds else None
+        lb = min(lab[c] for c in succs) if succs else None
+        if ub is None or lb is None or ub < lb:
+            # Every predecessor is ordered before every successor: no cycle is possible.
+            if ub is not None:
+                i = bisect.bisect_right(self.labels, ub)
+            elif lb is not None:
+                i = bisect.bisect_left(self.labels, lb)
+            else:
+                i = len(self.labels)
+            v = self._new_label(i)
+            self._insert(members, keys)
+            lab.append(v)
+            return True
+        # A cycle needs a path from a successor to a predecessor; every column on it is
+        # labelled below the highest predecessor.
+        fwd = {c for c in succs if lab[c] < ub}
+        stack = list(fwd)
+        while stack:
+            for v in self._step(stack.pop(), 1):
+                if v in preds:
+                    return False
+                if v not in fwd and lab[v] < ub:
+                    fwd.add(v)
+                    stack.append(v)
+        bwd = {c for c in preds if lab[c] > lb}
+        stack = list(bwd)
+        while stack:
+            for v in self._step(stack.pop(), -1):
+                if v not in bwd and lab[v] > lb:
+                    bwd.add(v)
+                    stack.append(v)
+        # Reorder: the columns reaching a predecessor, then the new one, then the columns
+        # reached from a successor, in the labels they held plus one fresh label after ub.
+        v = self._new_label(bisect.bisect_right(self.labels, ub))
+        pool = sorted([lab[c] for c in bwd] + [lab[c] for c in fwd] + [v])
+        cid = self._insert(members, keys)
+        lab.append(v)
+        moved = sorted(bwd, key=lab.__getitem__) + [cid] + sorted(fwd, key=lab.__getitem__)
+        for c, l in zip(moved, pool):
+            lab[c] = l
+        return True
+
+    def _try_add_search(self, members: dict[int, int]) -> bool:
         preds = self._neighbours(members, after=False)
         succs = self._neighbours(members, after=True)
         if preds & succs:
