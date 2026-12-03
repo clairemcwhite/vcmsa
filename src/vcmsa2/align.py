@@ -216,6 +216,27 @@ def _zscore_axis(S: np.ndarray, axis: int) -> np.ndarray:
     return d
 
 
+def _fill_upper_blocks(X: np.ndarray, offsets: np.ndarray, G: np.ndarray) -> None:
+    """Write every between-sequence block above the diagonal of G = X @ X.T.
+
+    The sequence list is split in two at the boundary nearest half its residues; one
+    product fills the block between the halves, and each half is split again. Each
+    product has two long operands, so X is read about log2(n) times rather than once
+    per sequence.
+    """
+    stack = [(0, len(offsets) - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo < 2:
+            continue
+        mid = (offsets[lo] + offsets[hi]) / 2
+        m = lo + 1 + int(np.argmin(np.abs(offsets[lo + 1:hi] - mid)))
+        a, b, c = offsets[lo], offsets[m], offsets[hi]
+        np.matmul(X[a:b], X[b:c].T, out=G[a:b, b:c])
+        stack.append((m, hi))
+        stack.append((lo, m))
+
+
 def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = True,
                          smooth: int = 0, zscore: bool = False, gram: Gram | None = None):
     """Return arrays (g1, g2, weight) of RBH edges between all sequence pairs.
@@ -227,13 +248,17 @@ def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = Tr
     n = len(offsets) - 1
     g1s, g2s, ws = [], [], []
     if gram is not None:
-        np.einsum("ij,ij->i", X, X, out=gram.G.reshape(-1)[::len(X) + 1])
+        G = gram.G
+        np.einsum("ij,ij->i", X, X, out=G.reshape(-1)[::len(X) + 1])
+        _fill_upper_blocks(X, offsets, G)
+        for i in range(n - 1):
+            G[offsets[i + 1]:, offsets[i]:offsets[i + 1]] = \
+                G[offsets[i]:offsets[i + 1], offsets[i + 1]:].T
     for i in range(n):
-        Xi = X[offsets[i]:offsets[i + 1]]
-        S_all = Xi @ X[offsets[i + 1]:].T
         if gram is not None:
-            gram.G[offsets[i]:offsets[i + 1], offsets[i + 1]:] = S_all
-            gram.G[offsets[i + 1]:, offsets[i]:offsets[i + 1]] = S_all.T
+            S_all = G[offsets[i]:offsets[i + 1], offsets[i + 1]:]
+        else:
+            S_all = X[offsets[i]:offsets[i + 1]] @ X[offsets[i + 1]:].T
         for j in range(i + 1, n):
             S = S_all[:, offsets[j] - offsets[i + 1]:offsets[j + 1] - offsets[i + 1]]
             T = zscore_rows_cols(S) if zscore else S
