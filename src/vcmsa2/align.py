@@ -29,8 +29,14 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
-# Default width that wider embeddings are reduced to by a signed count sketch (Params.sketch_dim).
+# Signed count sketch of embeddings wider than SKETCH_DIM (Params.sketch_dim). By default the
+# sketch width k is chosen per call from the residue count n (sketch_width): SKETCH_DIM while
+# n <= SKETCH_FULL_RES, then narrower, so that the pairwise similarity work n^2 * k stays near
+# SKETCH_DIM * SKETCH_FULL_RES^2, in steps of SKETCH_STEP and never below SKETCH_MIN.
 SKETCH_DIM = 1152
+SKETCH_MIN = 384
+SKETCH_FULL_RES = 2000
+SKETCH_STEP = 128
 _SKETCH_SEED = 20261202
 
 
@@ -44,7 +50,8 @@ class Params:
     refine: str = "full"            # leave-one-out refinement: "full", "free" or "none"
     smooth: int = 0                 # diagonal smoothing half-width for picking best hits
     zscore: bool = True             # z-score pairwise similarities before picking best hits
-    sketch_dim: int = SKETCH_DIM    # embeddings wider than this are count-sketched to it; 0 = exact
+    sketch_dim: int = -1            # embeddings wider than this are count-sketched to it; 0 = exact;
+                                    # -1 = chosen from the input size (sketch_width)
 
 
 class Column:
@@ -158,6 +165,25 @@ def _add_rows(acc, e):
     for i in range(e.shape[0]):
         for j in range(e.shape[1]):
             acc[j] += e[i, j]
+
+
+def sketch_width(sketch_dim: int, n_res: int, width: int) -> int:
+    """The sketch width prepare() gets for embeddings of `width` features: `sketch_dim` itself
+    when it is 0 or positive.
+
+    For -1 (the default): embeddings no wider than SKETCH_DIM are not sketched, and wider ones
+    are sketched to SKETCH_DIM up to SKETCH_FULL_RES residues and beyond that to the largest
+    multiple of SKETCH_STEP at most SKETCH_DIM * (SKETCH_FULL_RES / n_res)^2, so the Gram
+    product's n_res^2 * k stays near its value at SKETCH_FULL_RES residues, but never below
+    SKETCH_MIN. Depends on the residue count only, not on the order of the sequences.
+    """
+    if sketch_dim >= 0:
+        return sketch_dim
+    if width <= SKETCH_DIM:
+        return 0
+    n2 = max(int(n_res), 1) ** 2
+    k = SKETCH_DIM * SKETCH_FULL_RES * SKETCH_FULL_RES // n2 // SKETCH_STEP * SKETCH_STEP
+    return max(SKETCH_MIN, min(SKETCH_DIM, k))
 
 
 @functools.lru_cache(maxsize=8)
@@ -1191,7 +1217,9 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     n_res = sum(len(e) for e in embs)
     gram = Gram(n_res) if Gram.fits(n_res) else None
     diag = None if gram is None else gram.G.reshape(-1)[::n_res + 1]
-    X, offsets = prepare(embs, p.center, diag=diag, sketch_dim=p.sketch_dim)
+    width = np.shape(embs[0])[1] if np.ndim(embs[0]) == 2 else 0
+    X, offsets = prepare(embs, p.center, diag=diag,
+                         sketch_dim=sketch_width(p.sketch_dim, n_res, width))
     seq_of = np.repeat(np.arange(n), np.diff(offsets))
     pos_of = np.arange(len(X)) - offsets[seq_of]
 
