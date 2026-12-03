@@ -476,6 +476,318 @@ def _place_runs(order: list[Column], s: int, seq_len: int, offset: int, X, tau: 
         col_of = column_index()
 
 
+# Completion on the Gram path, with the columns held as flat arrays:
+#   mem[c, t]      residue of sequence t in column slot c, or -1
+#   seqs_in[c, :size[c]]  the sequences of column c in insertion order (a GramColumn's dict order)
+#   sq[c]          |sum of member vectors|^2, updated exactly as GramColumn.add/remove do
+#   order[:n_order]  the column slots in alignment order
+# Sums of Gram entries follow numpy's own summation order (pairwise_sum), so every value is
+# the one the GramColumn code computes: Gram.scores' reduceat is a0 + pairwise(rest), and
+# GramColumn._dot's sum is 0.0 + pairwise(all).
+
+@numba.njit(cache=True)
+def _pairwise_rows_block(V, lo, n, L, R, out):
+    """_pairwise_rows for n <= 128 (one block of numpy's pairwise_sum)."""
+    if n < 8:
+        for i in range(L):
+            out[i] = -0.0
+        for p in range(lo, lo + n):
+            for i in range(L):
+                out[i] += V[p, i]
+    elif n <= 128:
+        for q in range(8):
+            for i in range(L):
+                R[q, i] = V[lo + q, i]
+        p = 8
+        while p < n - (n % 8):
+            for q in range(8):
+                for i in range(L):
+                    R[q, i] += V[lo + p + q, i]
+            p += 8
+        for i in range(L):
+            out[i] = ((R[0, i] + R[1, i]) + (R[2, i] + R[3, i])) + \
+                     ((R[4, i] + R[5, i]) + (R[6, i] + R[7, i]))
+        for p in range(n - (n % 8), n):
+            for i in range(L):
+                out[i] += V[lo + p, i]
+
+
+@numba.njit(cache=True)
+def _pairwise_rows(V, lo, n, L, R, out):
+    """out[:L] = numpy's pairwise sum of rows V[lo:lo + n, :L] (float64); R is (8, >= L) scratch.
+
+    Above 128 rows numpy halves recursively; this walks the same tree with an explicit stack
+    (numba's cache does not reload recursive functions reliably).
+    """
+    if n <= 128:
+        _pairwise_rows_block(V, lo, n, L, R, out)
+        return
+    s_lo = np.empty(128, np.int64)
+    s_n = np.empty(128, np.int64)
+    s_stage = np.empty(128, np.int64)
+    vals = np.empty((128, L))
+    sp = 0
+    vp = 0
+    s_lo[0], s_n[0], s_stage[0] = lo, n, 0
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        a, m, stage = s_lo[sp], s_n[sp], s_stage[sp]
+        if m <= 128:
+            _pairwise_rows_block(V, a, m, L, R, vals[vp])
+            vp += 1
+        elif stage == 0:
+            m2 = m // 2
+            m2 -= m2 % 8
+            s_lo[sp], s_n[sp], s_stage[sp] = a, m, 1
+            s_lo[sp + 1], s_n[sp + 1], s_stage[sp + 1] = a + m2, m - m2, 0
+            s_lo[sp + 2], s_n[sp + 2], s_stage[sp + 2] = a, m2, 0
+            sp += 3
+        else:
+            vp -= 1
+            for i in range(L):
+                vals[vp - 1, i] += vals[vp, i]
+    for i in range(L):
+        out[i] = vals[0, i]
+
+
+@numba.njit(cache=True)
+def _pairwise_block(v, lo, n):
+    """_pairwise for n <= 128 (one block of numpy's pairwise_sum)."""
+    if n < 8:
+        res = -0.0
+        for p in range(lo, lo + n):
+            res += v[p]
+        return res
+    if n <= 128:
+        r0, r1, r2, r3 = v[lo], v[lo + 1], v[lo + 2], v[lo + 3]
+        r4, r5, r6, r7 = v[lo + 4], v[lo + 5], v[lo + 6], v[lo + 7]
+        p = 8
+        while p < n - (n % 8):
+            r0 += v[lo + p]
+            r1 += v[lo + p + 1]
+            r2 += v[lo + p + 2]
+            r3 += v[lo + p + 3]
+            r4 += v[lo + p + 4]
+            r5 += v[lo + p + 5]
+            r6 += v[lo + p + 6]
+            r7 += v[lo + p + 7]
+            p += 8
+        res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+        for p in range(n - (n % 8), n):
+            res += v[lo + p]
+        return res
+    return 0.0
+
+
+@numba.njit(cache=True)
+def _pairwise(v, lo, n):
+    """numpy's pairwise sum of v[lo:lo + n] (float64), its recursion walked with a stack."""
+    if n <= 128:
+        return _pairwise_block(v, lo, n)
+    s_lo = np.empty(128, np.int64)
+    s_n = np.empty(128, np.int64)
+    s_stage = np.empty(128, np.int64)
+    vals = np.empty(128)
+    s_lo[0], s_n[0], s_stage[0] = lo, n, 0
+    sp = 1
+    vp = 0
+    while sp > 0:
+        sp -= 1
+        a, m, stage = s_lo[sp], s_n[sp], s_stage[sp]
+        if m <= 128:
+            vals[vp] = _pairwise_block(v, a, m)
+            vp += 1
+        elif stage == 0:
+            m2 = m // 2
+            m2 -= m2 % 8
+            s_lo[sp], s_n[sp], s_stage[sp] = a, m, 1
+            s_lo[sp + 1], s_n[sp + 1], s_stage[sp + 1] = a + m2, m - m2, 0
+            s_lo[sp + 2], s_n[sp + 2], s_stage[sp + 2] = a, m2, 0
+            sp += 3
+        else:
+            vp -= 1
+            vals[vp - 1] += vals[vp]
+    return vals[0]
+
+
+@numba.njit(cache=True)
+def _gram_dot(G, g, mem, seqs_in, size, c, v):
+    """GramColumn._dot: X[g] . (sum of column c's member vectors); v is float64 scratch."""
+    n = size[c]
+    for p in range(n):
+        v[p] = G[g, mem[c, seqs_in[c, p]]]
+    return 0.0 + _pairwise(v, 0, n)
+
+
+@numba.njit(cache=True)
+def _gram_remove(G, mem, seqs_in, size, sq, order, n_order, s, anchored, full):
+    """Take sequence s out of every column (only its non-anchor residues unless `full`),
+    then drop emptied columns. Returns the new number of columns."""
+    v = np.empty(mem.shape[1])
+    k2 = 0
+    for k in range(n_order):
+        c = order[k]
+        g = mem[c, s]
+        if g >= 0 and (full or not anchored[g]):
+            n = size[c]
+            p = 0
+            while seqs_in[c, p] != s:
+                p += 1
+            for q in range(p, n - 1):
+                seqs_in[c, q] = seqs_in[c, q + 1]
+            size[c] = n - 1
+            mem[c, s] = -1
+            sq[c] -= 2.0 * _gram_dot(G, g, mem, seqs_in, size, c, v) + np.float64(G[g, g])
+        if size[c] > 0:
+            order[k2] = c
+            k2 += 1
+    return k2
+
+
+@numba.njit(cache=True)
+def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, offset, tau, buf):
+    """_place_runs on the flat arrays: place every unplaced residue of sequence s.
+
+    Returns (n_order, n_used); new columns take slots n_used, n_used + 1, ...
+    """
+    n_seqs = mem.shape[1]
+    V = np.empty((n_seqs, max(seq_len, 1)))
+    R = np.empty((8, max(seq_len, 1)))
+    rest = np.empty(max(seq_len, 1))
+    v = np.empty(n_seqs)
+    col_of = np.full(seq_len, -1, np.int64)
+    for k in range(n_order):
+        g = mem[order[k], s]
+        if g >= 0:
+            col_of[g - offset] = k
+    pos = 0
+    while pos < seq_len:
+        if col_of[pos] >= 0:
+            pos += 1
+            continue
+        start = pos
+        while pos < seq_len and col_of[pos] < 0:
+            pos += 1
+        end = pos                                   # run = residues [start, end)
+        left = col_of[start - 1] if start > 0 else -1
+        right = col_of[end] if end < seq_len else n_order
+        ncand = right - left - 1
+        L = end - start
+        r0 = offset + start
+        if ncand > 0:
+            # Gram.scores: G's cross-sequence blocks are exact transposes, so row h of a
+            # member gives G[r, h] for every residue r of the run, read contiguously.
+            S = np.empty((L, ncand))
+            for j in range(ncand):
+                c = order[left + 1 + j]
+                n = size[c]
+                for p in range(n):
+                    h = mem[c, seqs_in[c, p]]
+                    for i in range(L):
+                        V[p, i] = G[h, r0 + i]
+                _pairwise_rows(V, 1, n - 1, L, R, rest)
+                nrm = np.sqrt(max(sq[c], 0.0)) + 1e-9
+                for i in range(L):
+                    S[i, j] = (V[0, i] + rest[i]) / nrm - tau
+            match = _monotone_match(S)
+        else:
+            match = -np.ones(L, dtype=np.int64)
+        # Rebuild the slice between the flanking columns, inserting new columns for
+        # unmatched residues right after the last column used by s.
+        nb = 0
+        kk = 0
+        for i in range(L):
+            m = match[i]
+            r = r0 + i
+            if m >= 0:
+                for q in range(kk, m + 1):
+                    buf[nb] = order[left + 1 + q]
+                    nb += 1
+                c = order[left + 1 + m]
+                sq[c] += 2.0 * _gram_dot(G, r, mem, seqs_in, size, c, v) + np.float64(G[r, r])
+                mem[c, s] = r
+                seqs_in[c, size[c]] = s
+                size[c] += 1
+                kk = m + 1
+            else:
+                c = n_used
+                n_used += 1
+                mem[c, s] = r
+                seqs_in[c, 0] = s
+                size[c] = 1
+                sq[c] = np.float64(G[r, r])
+                buf[nb] = c
+                nb += 1
+        for q in range(kk, ncand):
+            buf[nb] = order[left + 1 + q]
+            nb += 1
+        delta = nb - ncand                          # >= 0: the slice keeps every candidate
+        for k in range(n_order - 1, right - 1, -1):
+            order[k + delta] = order[k]
+        for q in range(nb):
+            order[left + 1 + q] = buf[q]
+        n_order += delta
+        # s's later residues sit in columns after the slice, so they shift by delta
+        for p in range(end, seq_len):
+            if col_of[p] >= 0:
+                col_of[p] += delta
+    return n_order, n_used
+
+
+def _complete_gram(order: list["GramColumn"], offsets: np.ndarray, gram: Gram, tau: float,
+                   seq_order: list[int], rounds: int, refine: str) -> list["GramColumn"]:
+    """complete() after processing_order, on flat arrays; returns new GramColumns."""
+    G = gram.G
+    n_seqs = len(offsets) - 1
+    n_res = int(offsets[-1])
+    n_init = len(order)
+    passes = 1 + (rounds if refine != "none" else 0)
+    cap = n_init + n_res * passes + 1               # each placement adds <= seq_len columns
+    mem = np.full((cap, n_seqs), -1, dtype=np.int64)
+    seqs_in = np.zeros((cap, n_seqs), dtype=np.int64)
+    size = np.zeros(cap, dtype=np.int64)
+    sq = np.zeros(cap)
+    anchored = np.zeros(max(n_res, 1), dtype=np.bool_)
+    for c, col in enumerate(order):
+        for p, (t, g) in enumerate(col.members.items()):
+            mem[c, t] = g
+            seqs_in[c, p] = t
+            anchored[g] = True
+        size[c] = len(col.members)
+        sq[c] = col.sq
+    cols = np.empty(cap, dtype=np.int64)
+    cols[:n_init] = np.arange(n_init)
+    buf = np.empty(cap, dtype=np.int64)
+    n_order = n_used = n_init
+
+    def place(s):
+        return _gram_place(G, mem, seqs_in, size, sq, cols, n_order, n_used, s,
+                           int(offsets[s + 1] - offsets[s]), int(offsets[s]), float(tau), buf)
+
+    for s in seq_order:
+        n_order, n_used = place(s)
+    if refine != "none":
+        full = refine != "free"
+        for r in range(rounds):
+            before = mem[cols[:n_order]]
+            for s in seq_order:
+                n_order = _gram_remove(G, mem, seqs_in, size, sq, cols, n_order, s, anchored, full)
+                n_order, n_used = place(s)
+            if np.array_equal(mem[cols[:n_order]], before):
+                log.debug("refinement converged after %d rounds", r + 1)
+                break
+
+    out = []
+    for c in cols[:n_order].tolist():
+        col = GramColumn.__new__(GramColumn)
+        col.members = {t: int(mem[c, t]) for t in seqs_in[c, :size[c]].tolist()}
+        col.sq = float(sq[c])
+        col.gram = gram
+        out.append(col)
+    return out
+
+
 def processing_order(order: list[Column], offsets: np.ndarray, X, seqs: Sequence[str]) -> list[int]:
     """Order in which sequences are placed: best anchored first, independent of input order.
 
@@ -508,6 +820,9 @@ def complete(order: list[Column], offsets: np.ndarray, X, tau: float, seqs: Sequ
     (then `order` holds GramColumns).
     """
     seq_order = processing_order(order, offsets, X, seqs)
+    if isinstance(X, Gram):
+        order[:] = _complete_gram(order, offsets, X, tau, seq_order, rounds, refine)
+        return order
     anchored = {(s, g) for c in order for s, g in c.members.items()}
     for s in seq_order:
         _place_runs(order, s, offsets[s + 1] - offsets[s], offsets[s], X, tau)
