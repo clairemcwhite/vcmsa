@@ -398,144 +398,65 @@ def _zscore_axis(S: np.ndarray, axis: int) -> np.ndarray:
     return d
 
 
-_F32_EPS = np.float32(1e-9)
-_F32_HALF = np.float32(0.5)
-
-
-@numba.njit(cache=True)
-def _pw_leaf(a, lo, n):
-    """numpy's pairwise_sum on a[lo:lo + n] for n <= 128, in float32."""
-    if n < 8:
-        res = np.float32(-0.0)
-        for i in range(n):
-            res += a[lo + i]
-        return res
-    r0 = a[lo]
-    r1 = a[lo + 1]
-    r2 = a[lo + 2]
-    r3 = a[lo + 3]
-    r4 = a[lo + 4]
-    r5 = a[lo + 5]
-    r6 = a[lo + 6]
-    r7 = a[lo + 7]
-    i = 8
-    end = n - n % 8
-    while i < end:
-        r0 += a[lo + i]
-        r1 += a[lo + i + 1]
-        r2 += a[lo + i + 2]
-        r3 += a[lo + i + 3]
-        r4 += a[lo + i + 4]
-        r5 += a[lo + i + 5]
-        r6 += a[lo + i + 6]
-        r7 += a[lo + i + 7]
-        i += 8
-    res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
-    while i < n:
-        res += a[lo + i]
-        i += 1
-    return res
-
-
-@numba.njit(cache=True)
-def _pw_sum(a, n, fs, fn, fst, vals):
-    """numpy's float32 sum of a[:n] along a contiguous axis: +0.0 plus its pairwise_sum
-    (blocks of 128, halving above), with an explicit stack (fs/fn/fst frames, vals
-    results) instead of recursion."""
-    if n <= 128:
-        return np.float32(0.0) + _pw_leaf(a, 0, n)
-    sp = 0
-    vp = 0
-    fs[0] = 0
-    fn[0] = n
-    fst[0] = 0
-    sp = 1
-    while sp > 0:
-        t = sp - 1
-        m = fn[t]
-        if m <= 128:
-            vals[vp] = _pw_leaf(a, fs[t], m)
-            vp += 1
-            sp -= 1
-            continue
-        h = m // 2
-        h -= h % 8
-        if fst[t] == 0:
-            fst[t] = 1
-            fs[sp] = fs[t]
-            fn[sp] = h
-            fst[sp] = 0
-            sp += 1
-        elif fst[t] == 1:
-            fst[t] = 2
-            fs[sp] = fs[t] + h
-            fn[sp] = m - h
-            fst[sp] = 0
-            sp += 1
-        else:
-            vals[vp - 2] = vals[vp - 2] + vals[vp - 1]
-            vp -= 1
-            sp -= 1
-    return np.float32(0.0) + vals[0]
-
-
-@numba.njit(cache=True, error_model="numpy")
-def _zscore_stats(B, r0, c0, Li, Lj):
-    """Row and column means and std + 1e-9 of S = B[r0:r0 + Li, c0:c0 + Lj], each the
-    same float32 value numpy's S.mean / _zscore_axis computes: row sums in numpy's
-    pairwise order, column sums row by row from zero (pairwise when there is one
-    column), each divided by the count in float64 and rounded to float32."""
-    fs = np.empty(64, np.int64)
-    fn = np.empty(64, np.int64)
-    fst = np.empty(64, np.int64)
-    vals = np.empty(64, np.float32)
-    buf = np.empty(Lj, np.float32)
-    mr = np.empty(Li, np.float32)
-    mc = np.zeros(Lj, np.float32)
-    nr = np.float64(Lj)
-    nc = np.float64(Li)
-    for i in range(Li):
-        row = B[r0 + i, c0:c0 + Lj]
-        for j in range(Lj):
-            mc[j] += row[j]
-        mr[i] = np.float32(np.float64(_pw_sum(row, Lj, fs, fn, fst, vals)) / nr)
-    for j in range(Lj):
-        mc[j] = np.float32(np.float64(mc[j]) / nc)
-    sr = np.empty(Li, np.float32)
-    sc = np.zeros(Lj, np.float32)
-    for i in range(Li):
-        row = B[r0 + i, c0:c0 + Lj]
-        m = mr[i]
-        for j in range(Lj):
-            d = row[j] - m
-            buf[j] = d * d
-        for j in range(Lj):
-            e = row[j] - mc[j]
-            sc[j] += e * e
-        sr[i] = np.sqrt(np.float32(np.float64(_pw_sum(buf, Lj, fs, fn, fst, vals)) / nr)) + _F32_EPS
-    for j in range(Lj):
-        sc[j] = np.sqrt(np.float32(np.float64(sc[j]) / nc)) + _F32_EPS
-    if Lj == 1:
-        # A single column is summed by numpy as one strided pairwise sum, not row by row.
-        col = np.empty(Li, np.float32)
-        for i in range(Li):
-            col[i] = B[r0 + i, c0]
-        m = np.float32(np.float64(_pw_sum(col, Li, fs, fn, fst, vals)) / nc)
-        for i in range(Li):
-            e = col[i] - m
-            col[i] = e * e
-        mc[0] = m
-        sc[0] = np.sqrt(np.float32(np.float64(_pw_sum(col, Li, fs, fn, fst, vals)) / nc)) + _F32_EPS
-    return mr, sr, mc, sc
-
-
 @numba.njit(cache=True, error_model="numpy")
 def _zscore_best_kernel(B, r0, c0, Li, Lj):
-    """argmax(1), argmax(0) of zscore_rows_cols(S) for S = B[r0:r0 + Li, c0:c0 + Lj],
-    and whether any z-score was NaN (the picks are then not numpy's). Each row's
-    z-scores ((S - mean_r) / sd_r + (S - mean_c) / sd_c) * 0.5 are computed in float32
-    as numpy computes them, into one row buffer; ties go to the first index."""
-    mr, sr, mc, sc = _zscore_stats(B, r0, c0, Li, Lj)
+    """argmax(1), argmax(0) of the z-scores (S - mean_r) / sd_r + (S - mean_c) / sd_c
+    of S = B[r0:r0 + Li, c0:c0 + Lj], and whether any z-score was NaN (the picks are
+    then not numpy's). Two passes over S and no (Li, Lj) temporary: the first sums
+    each row and column and their squares in float64 (mean and std from the moments),
+    the second forms each row's z-scores in float32 and updates the row and column
+    maxima; ties go to the first index. The scores equal zscore_rows_cols' up to
+    rounding and a factor 2, which no argmax sees."""
+    cs = np.zeros(Lj, np.float64)
+    cq = np.zeros(Lj, np.float64)
+    ra = np.empty(Li, np.float32)
+    rm = np.empty(Li, np.float32)
+    for i in range(Li):
+        row = B[r0 + i, c0:c0 + Lj]
+        # Four independent row sums, so the adds do not wait on one another.
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        q0 = 0.0
+        q1 = 0.0
+        q2 = 0.0
+        q3 = 0.0
+        j = 0
+        while j + 4 <= Lj:
+            a0 = np.float64(row[j])
+            a1 = np.float64(row[j + 1])
+            a2 = np.float64(row[j + 2])
+            a3 = np.float64(row[j + 3])
+            s0 += a0
+            s1 += a1
+            s2 += a2
+            s3 += a3
+            q0 += a0 * a0
+            q1 += a1 * a1
+            q2 += a2 * a2
+            q3 += a3 * a3
+            j += 4
+        while j < Lj:
+            a0 = np.float64(row[j])
+            s0 += a0
+            q0 += a0 * a0
+            j += 1
+        for j in range(Lj):
+            v = np.float64(row[j])
+            cs[j] += v
+            cq[j] += v * v
+        m = ((s0 + s1) + (s2 + s3)) / Lj
+        var = ((q0 + q1) + (q2 + q3)) / Lj - m * m
+        ra[i] = np.float32(1.0 / (np.sqrt(max(var, 0.0)) + 1e-9))
+        rm[i] = np.float32(m)
+    ca = np.empty(Lj, np.float32)
+    cm = np.empty(Lj, np.float32)
+    for j in range(Lj):
+        m = cs[j] / Li
+        var = cq[j] / Li - m * m
+        ca[j] = np.float32(1.0 / (np.sqrt(max(var, 0.0)) + 1e-9))
+        cm[j] = np.float32(m)
     row_best = np.zeros(Li, np.int64)
     col_best = np.zeros(Lj, np.int64)
     cmax = np.full(Lj, -np.inf, np.float32)
@@ -543,26 +464,44 @@ def _zscore_best_kernel(B, r0, c0, Li, Lj):
     nan = False
     for i in range(Li):
         row = B[r0 + i, c0:c0 + Lj]
-        m = mr[i]
-        s = sr[i]
+        m = rm[i]
+        a = ra[i]
         for j in range(Lj):
             v = row[j]
-            z[j] = ((v - m) / s + (v - mc[j]) / sc[j]) * _F32_HALF
-        rmax = z[0]
-        for j in range(1, Lj):
-            zz = z[j]
-            rmax = zz if zz > rmax else rmax
+            zz = (v - m) * a + (v - cm[j]) * ca[j]
+            z[j] = zz
+            nan |= zz != zz
+            c = cmax[j]
+            gt = zz > c
+            cmax[j] = zz if gt else c
+            col_best[j] = i if gt else col_best[j]
+        # The row maximum in four lanes, then its first index.
+        m0 = z[0]
+        m1 = m0
+        m2 = m0
+        m3 = m0
+        j = 1
+        while j + 4 <= Lj:
+            x0 = z[j]
+            x1 = z[j + 1]
+            x2 = z[j + 2]
+            x3 = z[j + 3]
+            m0 = x0 if x0 > m0 else m0
+            m1 = x1 if x1 > m1 else m1
+            m2 = x2 if x2 > m2 else m2
+            m3 = x3 if x3 > m3 else m3
+            j += 4
+        while j < Lj:
+            x0 = z[j]
+            m0 = x0 if x0 > m0 else m0
+            j += 1
+        m0 = m1 if m1 > m0 else m0
+        m2 = m3 if m3 > m2 else m2
+        rmax = m2 if m2 > m0 else m0
         rb = 0
         while rb < Lj - 1 and z[rb] != rmax:
             rb += 1
         row_best[i] = rb
-        for j in range(Lj):
-            zz = z[j]
-            cm = cmax[j]
-            gt = zz > cm
-            nan |= zz != zz
-            cmax[j] = zz if gt else cm
-            col_best[j] = i if gt else col_best[j]
     return row_best, col_best, nan
 
 
@@ -624,7 +563,8 @@ def reciprocal_best_hits(X: np.ndarray, offsets: np.ndarray, colinear: bool = Tr
         else:
             S_all = X[offsets[i]:offsets[i + 1]] @ X[offsets[i + 1]:].T
         # z-scores without smoothing on float32 go through one kernel per pair; it picks
-        # the same best hits as the numpy path below, which every other setting takes.
+        # the same best hits as the numpy path below up to rounding (its moments are
+        # summed in another order), which every other setting takes.
         base = G if gram is not None else S_all
         fused_ok = (zscore and smooth <= 0 and base.dtype == np.float32
                     and base.flags.c_contiguous)
@@ -1161,27 +1101,60 @@ def _gram_place(G, mem, seqs_in, size, sq, order, n_order, n_used, s, seq_len, o
     return n_order, n_used
 
 
-def _complete_gram(order: list["GramColumn"], offsets: np.ndarray, gram: Gram, tau: float,
-                   seq_order: list[int], rounds: int, refine: str) -> list["GramColumn"]:
-    """complete() after processing_order, on flat arrays; returns new GramColumns."""
-    G = gram.G
-    n_seqs = len(offsets) - 1
-    n_res = int(offsets[-1])
-    n_init = len(order)
-    passes = 1 + (rounds if refine != "none" else 0)
-    cap = n_init + n_res * passes + 1               # each placement adds <= seq_len columns
+def _gram_flat(members: list[dict[int, int]], n_seqs: int, n_res: int, passes: int):
+    """Flat arrays for `members` (one dict per column, in order), with room for every
+    column placement and refinement can add: each placement adds <= seq_len columns."""
+    n_init = len(members)
+    cap = n_init + n_res * passes + 1
     mem = np.full((cap, n_seqs), -1, dtype=np.int64)
     seqs_in = np.zeros((cap, n_seqs), dtype=np.int64)
     size = np.zeros(cap, dtype=np.int64)
-    sq = np.zeros(cap)
     anchored = np.zeros(max(n_res, 1), dtype=np.bool_)
-    for c, col in enumerate(order):
-        for p, (t, g) in enumerate(col.members.items()):
+    for c, m in enumerate(members):
+        for p, (t, g) in enumerate(m.items()):
             mem[c, t] = g
             seqs_in[c, p] = t
             anchored[g] = True
-        size[c] = len(col.members)
-        sq[c] = col.sq
+        size[c] = len(m)
+    return mem, seqs_in, size, np.zeros(cap), anchored
+
+
+@numba.njit(cache=True)
+def _gram_col_stats(G, mem, seqs_in, size, n_cols, sq, frac, fit):
+    """GramColumn.__init__'s sq for columns 0..n_cols-1, and processing_order's per-sequence
+    sums over those columns' members: frac[t] += 1 and fit[t] += the member's cosine with
+    its column's centroid (GramColumn.member_cos)."""
+    rows = np.empty(seqs_in.shape[1])
+    for c in range(n_cols):
+        n = size[c]
+        tot = 0.0
+        for p in range(n):
+            g = mem[c, seqs_in[c, p]]
+            acc = 0.0
+            for q in range(n):
+                acc += np.float64(G[g, mem[c, seqs_in[c, q]]])
+            rows[p] = acc
+            tot += acc
+        sq[c] = tot
+        nrm = np.sqrt(max(tot, 0.0)) + 1e-9
+        for p in range(n):
+            t = seqs_in[c, p]
+            frac[t] += 1.0
+            fit[t] += rows[p] / nrm
+
+
+def _order_by_fit(frac: np.ndarray, fit: np.ndarray, offsets: np.ndarray,
+                  seqs: Sequence[str]) -> list[int]:
+    """processing_order's sort, from its per-sequence member counts and cosine sums."""
+    fit = fit / np.maximum(frac, 1)
+    frac = frac / np.diff(offsets)
+    return sorted(range(len(frac)), key=lambda s: (-round(frac[s], 6), -round(fit[s], 6), seqs[s]))
+
+
+def _gram_complete_flat(G, mem, seqs_in, size, sq, anchored, n_init, offsets, tau,
+                        seq_order, rounds, refine):
+    """complete() after processing_order on the flat arrays; returns (cols, n_order)."""
+    cap = len(size)
     cols = np.empty(cap, dtype=np.int64)
     cols[:n_init] = np.arange(n_init)
     buf = np.empty(cap, dtype=np.int64)
@@ -1203,7 +1176,10 @@ def _complete_gram(order: list["GramColumn"], offsets: np.ndarray, gram: Gram, t
             if np.array_equal(mem[cols[:n_order]], before):
                 log.debug("refinement converged after %d rounds", r + 1)
                 break
+    return cols, n_order
 
+
+def _gram_columns(gram: Gram, mem, seqs_in, size, sq, cols, n_order) -> list["GramColumn"]:
     out = []
     for c in cols[:n_order].tolist():
         col = GramColumn.__new__(GramColumn)
@@ -1212,6 +1188,99 @@ def _complete_gram(order: list["GramColumn"], offsets: np.ndarray, gram: Gram, t
         col.gram = gram
         out.append(col)
     return out
+
+
+def _complete_gram(order: list["GramColumn"], offsets: np.ndarray, gram: Gram, tau: float,
+                   seq_order: list[int], rounds: int, refine: str) -> list["GramColumn"]:
+    """complete() after processing_order, on flat arrays; returns new GramColumns."""
+    passes = 1 + (rounds if refine != "none" else 0)
+    mem, seqs_in, size, sq, anchored = _gram_flat([c.members for c in order], len(offsets) - 1,
+                                                  int(offsets[-1]), passes)
+    for c, col in enumerate(order):
+        sq[c] = col.sq
+    cols, n_order = _gram_complete_flat(gram.G, mem, seqs_in, size, sq, anchored, len(order),
+                                        offsets, tau, seq_order, rounds, refine)
+    return _gram_columns(gram, mem, seqs_in, size, sq, cols, n_order)
+
+
+@numba.njit(cache=True)
+def _gram_merge(G, mem, seqs_in, size, sq, cols, n_order, threshold):
+    """merge_adjacent on the flat arrays; compacts cols in place and returns the new n_order."""
+    while True:
+        sims = np.empty(max(n_order - 1, 0))
+        ok = np.zeros(max(n_order - 1, 0), dtype=np.bool_)
+        for k in range(n_order - 1):
+            a = cols[k]
+            b = cols[k + 1]
+            disjoint = True
+            for q in range(size[b]):
+                if mem[a, seqs_in[b, q]] >= 0:
+                    disjoint = False
+                    break
+            if not disjoint:
+                continue
+            dot = 0.0
+            for p in range(size[a]):
+                g = mem[a, seqs_in[a, p]]
+                for q in range(size[b]):
+                    dot += np.float64(G[g, mem[b, seqs_in[b, q]]])
+            na = np.sqrt(max(sq[a], 0.0)) + 1e-9
+            nb = np.sqrt(max(sq[b], 0.0)) + 1e-9
+            sims[k] = dot / (na * nb)
+            ok[k] = True
+        ks = np.flatnonzero(ok)
+        # merge_adjacent's sorted((sim, k), reverse=True): sim descending, then k descending
+        srt = ks[np.argsort(sims[ks], kind="mergesort")[::-1]]
+        alive = np.ones(n_order, dtype=np.bool_)
+        changed = False
+        for k in srt:
+            if sims[k] < threshold:
+                break
+            if not (alive[k] and alive[k + 1]):
+                continue
+            a = cols[k]
+            b = cols[k + 1]
+            disjoint = True
+            for q in range(size[b]):
+                if mem[a, seqs_in[b, q]] >= 0:
+                    disjoint = False
+                    break
+            if not disjoint:
+                continue
+            for q in range(size[b]):
+                t = seqs_in[b, q]
+                g = mem[b, t]
+                sq[a] += 2.0 * _gram_dot(G, g, mem, seqs_in, size, a) + np.float64(G[g, g])
+                mem[a, t] = g
+                seqs_in[a, size[a]] = t
+                size[a] += 1
+            alive[k + 1] = False
+            changed = True
+        if not changed:
+            return n_order
+        k2 = 0
+        for k in range(n_order):
+            if alive[k]:
+                cols[k2] = cols[k]
+                k2 += 1
+        n_order = k2
+
+
+def _align_gram(anchors: list[dict[int, int]], offsets: np.ndarray, gram: Gram, p: "Params",
+                seqs: Sequence[str]) -> list["GramColumn"]:
+    """complete() and merge_adjacent() on the Gram path, with the columns kept as flat arrays
+    from the anchors to the merged result; GramColumns are built for the final columns only."""
+    n = len(offsets) - 1
+    rounds, refine = p.refine_rounds, p.refine
+    passes = 1 + (rounds if refine != "none" else 0)
+    mem, seqs_in, size, sq, anchored = _gram_flat(anchors, n, int(offsets[-1]), passes)
+    frac, fit = np.zeros(n), np.zeros(n)
+    _gram_col_stats(gram.G, mem, seqs_in, size, len(anchors), sq, frac, fit)
+    seq_order = _order_by_fit(frac, fit, offsets, seqs)
+    cols, n_order = _gram_complete_flat(gram.G, mem, seqs_in, size, sq, anchored, len(anchors),
+                                        offsets, p.match_threshold, seq_order, rounds, refine)
+    n_order = _gram_merge(gram.G, mem, seqs_in, size, sq, cols, n_order, float(p.merge_threshold))
+    return _gram_columns(gram, mem, seqs_in, size, sq, cols, n_order)
 
 
 def processing_order(order: list[Column], offsets: np.ndarray, X, seqs: Sequence[str]) -> list[int]:
@@ -1226,9 +1295,7 @@ def processing_order(order: list[Column], offsets: np.ndarray, X, seqs: Sequence
         for s, f in zip(c.members, c.member_cos(X)):
             frac[s] += 1
             fit[s] += f
-    fit = fit / np.maximum(frac, 1)
-    frac = frac / np.diff(offsets)
-    return sorted(range(n), key=lambda s: (-round(frac[s], 6), -round(fit[s], 6), seqs[s]))
+    return _order_by_fit(frac, fit, offsets, seqs)
 
 
 def _snapshot(order: list[Column]):
@@ -1330,10 +1397,12 @@ def align(seqs: Sequence[str], embs: Sequence[np.ndarray], params: Params | None
     anchors = order_columns(cands, n, pos_of)
     log.info("%d anchor columns from %d candidates", len(anchors), len(cands))
 
-    space = X if gram is None else gram
-    order = [_new_column(dict(m), space) for m in anchors]
-    order = complete(order, offsets, space, p.match_threshold, seqs, p.refine_rounds, p.refine)
-    order = merge_adjacent(order, space, p.merge_threshold)
+    if gram is None:
+        order = [Column(dict(m), X) for m in anchors]
+        order = complete(order, offsets, X, p.match_threshold, seqs, p.refine_rounds, p.refine)
+        order = merge_adjacent(order, X, p.merge_threshold)
+    else:
+        order = _align_gram([dict(m) for m in anchors], offsets, gram, p, seqs)
     rows = to_rows(order, seqs, offsets)
     for s, r in enumerate(rows):
         assert r.replace("-", "") == seqs[s]
