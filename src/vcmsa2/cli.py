@@ -20,9 +20,12 @@ log = logging.getLogger("vcmsa2")
 
 
 def get_args(argv=None):
-    p = argparse.ArgumentParser(prog="vcmsa2", description="Vector-clustering multiple sequence alignment")
-    p.add_argument("-i", "--in", dest="fasta", required=True, help="input FASTA of unaligned proteins")
-    p.add_argument("-o", "--out", help="output alignment ('-' for stdout)")
+    p = argparse.ArgumentParser(
+        prog="vcmsa2", description="Vector-clustering multiple sequence alignment",
+        epilog="examples:  vcmsa2 in.fasta > out.aln   |   vcmsa2 -i in.fasta -o out.aln --html out.html")
+    p.add_argument("input", nargs="?", metavar="FASTA", help="input FASTA of unaligned proteins")
+    p.add_argument("-i", "--in", dest="fasta", help="input FASTA (same as the positional argument)")
+    p.add_argument("-o", "--out", help="output alignment (default: stdout, unless --scores or --html is given)")
     p.add_argument("-f", "--format", choices=["fasta", "clustal"], default="fasta")
     p.add_argument("--scores", help="write per-column embedding consistency scores to this TSV")
     p.add_argument("--html", help="write an HTML view of the alignment coloured by consistency")
@@ -31,9 +34,12 @@ def get_args(argv=None):
 
     e = p.add_argument_group("embeddings")
     e.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"HF model id or path (default {DEFAULT_MODEL})")
-    e.add_argument("--revision", default=DEFAULT_REVISION, help="model revision to pin ('' for latest)")
-    e.add_argument("-l", "--layers", type=int, nargs="+", default=list(DEFAULT_LAYERS),
-                   help="hidden-state indices to concatenate (default %(default)s)")
+    e.add_argument("--revision", default=None,
+                   help="model revision (default: a pinned revision for the default model, the latest "
+                        "for any other; '' for latest)")
+    e.add_argument("-l", "--layers", type=int, nargs="+", default=None,
+                   help="hidden-state indices to concatenate (default: per model; "
+                        f"{' '.join(map(str, DEFAULT_LAYERS))} for ESM++ large, 8 20 24 26 for ESM++ small)")
     e.add_argument("--device", help="cuda / mps / cpu (default: best available)")
     e.add_argument("--max-tokens", type=int, default=8000, help="tokens per embedding batch")
     e.add_argument("--emb-in", help="load embeddings from a .npz written by --emb-out instead of running the model")
@@ -53,12 +59,27 @@ def get_args(argv=None):
                    help="diagonal smoothing half-width when picking best hits (default %(default)s)")
     a.add_argument("--no-zscore", dest="zscore", action="store_false",
                    help="don't z-score pairwise similarities when picking best hits")
+    a.add_argument("--sketch-dim", type=int, default=d.sketch_dim,
+                   help="count-sketch embeddings wider than this to this many features before aligning; "
+                        "-1 picks the width from the input size, 0 aligns on the full embeddings "
+                        "(default %(default)s)")
+    a.add_argument("--exact", dest="sketch_dim", action="store_const", const=0,
+                   help="align on the full embeddings (same as --sketch-dim 0): slower, no approximation")
 
     p.add_argument("-v", "--verbose", action="count", default=0)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = p.parse_args(argv)
+    if args.input and args.fasta:
+        p.error("give the input FASTA once: either as an argument or with -i")
+    if args.revision is None:
+        args.revision = DEFAULT_REVISION if args.model == DEFAULT_MODEL else ""
+    args.fasta = args.fasta or args.input
+    if not args.fasta:
+        p.error("no input: give a FASTA file")
     if not (args.out or args.scores or args.html):
-        p.error("nothing to write: give at least one of -o, --scores, --html")
+        if args.aligned:
+            p.error("nothing to write: with --aligned give at least one of --scores, --html")
+        args.out = "-"
     return args
 
 
@@ -73,6 +94,8 @@ def main(argv=None):
     args = get_args(argv)
     logging.basicConfig(level=[logging.WARNING, logging.INFO, logging.DEBUG][min(args.verbose, 2)],
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    if not os.path.isfile(args.fasta):
+        sys.exit(f"input FASTA not found: {args.fasta}")
     if args.aligned:
         names, rows = read_alignment_fasta(args.fasta)
         rows = ["".join(ch if ch.isalpha() else "-" for ch in r.upper()) for r in rows]
@@ -88,7 +111,10 @@ def main(argv=None):
     if args.emb_in:
         embs = load_embeddings(args.emb_in, names, seqs)
     else:
-        from .embed import embed_sequences, load_model
+        from .embed import default_layers, embed_sequences, load_model
+
+        if args.layers is None:
+            args.layers = list(default_layers(args.model))
 
         model, tok = load_model(args.model, args.revision or None, args.device)
         embs = embed_sequences(seqs, model, tok, args.layers, args.max_tokens)
@@ -105,7 +131,8 @@ def run_alignment(args, seqs, embs):
     t = time.time()
     params = Params(center=args.center, min_anchor_frac=args.min_anchor_frac,
                     match_threshold=args.match_threshold, merge_threshold=args.merge_threshold,
-                    refine_rounds=args.refine_rounds, refine=args.refine, smooth=args.smooth, zscore=args.zscore)
+                    refine_rounds=args.refine_rounds, refine=args.refine, smooth=args.smooth, zscore=args.zscore,
+                    sketch_dim=args.sketch_dim)
     rows = align(seqs, embs, params)
     log.info("aligned %d sequences into %d columns in %.1fs", len(seqs), len(rows[0]), time.time() - t)
     return rows

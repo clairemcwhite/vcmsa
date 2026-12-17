@@ -233,13 +233,24 @@ def test_get_args_defaults_match_params(inputs):
     assert (a.center, a.min_anchor_frac, a.match_threshold, a.merge_threshold, a.refine, a.refine_rounds,
             a.smooth, a.zscore) == (d.center, d.min_anchor_frac, d.match_threshold, d.merge_threshold,
                                     d.refine, d.refine_rounds, d.smooth, d.zscore)
-    assert a.format == "fasta" and a.layers == list(embed.DEFAULT_LAYERS) and a.max_tokens == 8000
+    assert a.format == "fasta" and a.layers is None and a.max_tokens == 8000
     assert a.model == embed.DEFAULT_MODEL and a.revision == embed.DEFAULT_REVISION
 
 
+def test_default_layers_are_per_model(caplog):
+    assert embed.default_layers() == embed.DEFAULT_LAYERS == tuple(range(-20, -4))
+    assert embed.default_layers("Synthyra/ESMplusplus_small") == (8, 20, 24, 26)
+    assert embed.default_layers("/some/dir/esmplusplus_small/") == (8, 20, 24, 26)
+    with caplog.at_level("WARNING"):
+        assert embed.default_layers("facebook/esm2_t12_35M_UR50D") == embed.DEFAULT_LAYERS
+    assert "no default layers" in caplog.text
+
+
 @pytest.mark.parametrize("argv", [
-    [],                                        # -i is required
-    ["-i", "x.fa"],                            # nothing to write
+    [],                                        # an input is required
+    ["x.fa", "-i", "y.fa"],                    # input given twice
+    ["-i", "x.fa", "--aligned"],               # nothing to write
+    ["-i", "x.fa", "--sketch-dim", "wide"],
     ["-i", "x.fa", "-o", "y", "--refine", "bogus"],
     ["-i", "x.fa", "-o", "y", "-f", "phylip"],
     ["-i", "x.fa", "-o", "y", "--smooth", "one"],
@@ -248,6 +259,33 @@ def test_get_args_errors_exit_2(argv, capsys):
     with pytest.raises(SystemExit) as e:
         cli.get_args(argv)
     assert e.value.code == 2
+
+
+def test_positional_input_and_stdout_default():
+    a = cli.get_args(["x.fa"])
+    assert a.fasta == "x.fa" and a.out == "-"
+    assert cli.get_args(["-i", "x.fa"]).out == "-"
+    b = cli.get_args(["x.fa", "--html", "v.html"])
+    assert b.out is None and b.html == "v.html"
+
+
+def test_revision_pinned_only_for_default_model():
+    assert cli.get_args(["x.fa"]).revision == embed.DEFAULT_REVISION
+    assert cli.get_args(["x.fa", "-m", "Synthyra/ESMplusplus_small"]).revision == ""
+    assert cli.get_args(["x.fa", "-m", "Synthyra/ESMplusplus_small", "--revision", "abc"]).revision == "abc"
+    assert cli.get_args(["x.fa", "--revision", ""]).revision == ""
+
+
+def test_sketch_flags():
+    assert cli.get_args(["x.fa"]).sketch_dim == Params().sketch_dim == -1
+    assert cli.get_args(["x.fa", "--exact"]).sketch_dim == 0
+    assert cli.get_args(["x.fa", "--sketch-dim", "512"]).sketch_dim == 512
+
+
+def test_missing_input_file_exits(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        cli.main([str(tmp_path / "nope.fa")])
+    assert "not found" in str(e.value.code)
 
 
 def test_version_flag(capsys):

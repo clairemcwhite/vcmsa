@@ -6,21 +6,45 @@ Python library to run vector clustering Multiple Sequence Alignment (vcMSA).
 
 VcMSA uses protein language models to allow alignment of protein sets with conserved function/structure but poorly conserved sequence.
 
-This is an alpha version of the algorithm code that functions as a proof-of-concept, expect later optimization for speed and efficiency
+Version 2 (`vcmsa2`) is the current aligner. The original pipeline from the 2023 paper is still
+shipped as the `vcmsa` command and is described under [vcmsa v1](#vcmsa-v1-legacy) below.
 
-## vcmsa2 (alpha)
+## vcmsa2
 
-`vcmsa2` is a rewrite of the alignment core (~400 lines in `src/vcmsa2/align.py`, replacing ~6k lines
-in `src/vcmsa` + `bin/vcmsa`) using ESM-C 600M embeddings via
-[ESM++ large](https://huggingface.co/Synthyra/ESMplusplus_large). The original pipeline is untouched in
-`src/vcmsa` / `bin/vcmsa`.
+### Quick start
 
 ```bash
-pip install .            # installs the `vcmsa2` command
-vcmsa2 -i example_files/LDLa.vie.20seqs.fasta -o LDLa.aln            # FASTA output
-vcmsa2 -i in.fasta -o out.aln -f clustal --emb-out in.emb.npz         # also cache embeddings
-vcmsa2 -i in.fasta -o out.aln --emb-in in.emb.npz                     # re-align without the model
+pip install git+https://github.com/clairemcwhite/vcmsa.git
+vcmsa2 proteins.fasta > proteins.aln
 ```
+
+That is all that is needed: the protein language model
+([ESM++ large](https://huggingface.co/Synthyra/ESMplusplus_large), ESM-C 600M, a 2.3 GB download) is
+fetched from Hugging Face on the first run and cached. A GPU is used if there is one; otherwise the
+model runs on CPU, where embedding is the slow step (about a minute for 20 short sequences on one
+core, model loading included) and the alignment itself takes seconds.
+
+More options:
+
+```bash
+vcmsa2 -i in.fasta -o out.aln                                  # same, with flags
+vcmsa2 -i in.fasta -o out.aln -f clustal --emb-out in.emb.npz  # Clustal output, cache embeddings
+vcmsa2 -i in.fasta -o out.aln --emb-in in.emb.npz              # re-align without the model
+vcmsa2 -i in.fasta -o out.aln -m Synthyra/ESMplusplus_small    # smaller, faster model
+vcmsa2 -i in.fasta -o out.aln --exact                          # no sketch (see Speed)
+vcmsa2 -h                                                      # everything else
+```
+
+From Python:
+
+```python
+import vcmsa2
+rows = vcmsa2.align_sequences(["MKTAYIAKQRQISFVKSHFSRQ", "MKTAYIAKQRISFVKSHFSRQLE", "MKAYIAKQRQISFVKHFSRQ"])
+# one gapped string per sequence, in input order
+```
+
+To align many families in one process, load the model once (`vcmsa2.embed.load_model`,
+`vcmsa2.embed.embed_sequences`) and call `vcmsa2.align(seqs, embeddings)` per family.
 
 Column consistency scores and a coloured alignment view:
 
@@ -44,6 +68,8 @@ How it works:
    are layer-normalised individually and then concatenated. Raw hidden-state norms grow
    ~80x with depth, so without per-layer normalisation the deepest layers dominate.
    Features are then mean-centred over the input set and L2-normalised.
+   Layer choice is model-specific. With `-m Synthyra/ESMplusplus_small` the default is hidden
+   states `8 20 24 26` (3,840-D per residue); for any other model, pick layers with `--layers`.
 2. **Anchors.** Reciprocal best hits between every pair of sequences, picked on row/column
    z-scored cosine similarity. Each pair keeps only its heaviest co-linear (non-crossing) chain.
 3. **Columns.** The RBH graph is split into columns with at most one residue per sequence:
@@ -60,6 +86,26 @@ How it works:
    repairs misordered anchor columns.
 7. **Merge.** Adjacent columns with disjoint sequences and similar centroids are merged.
 
+### Speed
+
+By default, embeddings wider than 1,152 features are reduced with a fixed signed count sketch
+before aligning (1,152 features up to 2,000 residues in total, narrower for larger inputs, never
+below 384). Similarities are then approximate, and alignments can differ slightly from the exact
+ones. `--exact` (or `--sketch-dim 0`) aligns on the full embeddings.
+
+On 90 families the method was not tuned on (40 QuanTest2 sets of 20 sequences, 50 HOMSTRAD
+families; ESM++ large, 1 CPU core, alignment time without embedding):
+
+| | mean SP | mean TC | align time, all 90 |
+|---|---|---|---|
+| `--exact` | 0.8739 | 0.8314 | 95.8 s |
+| default (sketch) | 0.8756 | 0.8341 | 8.0 s |
+
+Single families move in both directions (SP lower on 31, equal on 31, higher on 28); the largest
+drops were 0.019 SP and 0.045 TC.
+
+The first run compiles the alignment kernels (a few seconds); later runs reuse the compiled cache.
+
 Not yet ported from v1: outlier sequence exclusion, sequence sub-grouping with mafft merging,
 attention-head selection, and PCA plots.
 
@@ -67,7 +113,9 @@ attention-head selection, and PCA plots.
 
 BAliBASE 3, all BBS sets with at most 2,700 residues in total (32 from RV11, 28 from RV12). Scores are
 SP and TC on reference core blocks (`benchmarks/score.py`). Both vcmsa versions were given identical
-ESM++ features (same layers, per-layer normalisation).
+ESM++ features (same layers, per-layer normalisation). These numbers were measured on the full
+embeddings (what `--exact` gives now), before the sketch became the default, and have not been re-run
+with it.
 
 | | RV11 SP | RV11 TC | RV12 SP | RV12 TC |
 |---|---|---|---|---|
@@ -81,8 +129,7 @@ ESM++ features (same layers, per-layer normalisation).
 Per-case wins/losses (|ΔSP| > 0.01) for vcmsa2: RV11 14/6 vs v1 and 26/4 vs MAFFT; RV12 3/2 vs v1 and 12/4 vs MAFFT.
 Most of the RV12 gain over v1 comes from one set (BBS12020, SP 0.50 -> 1.00), where refinement repaired a misordered anchor.
 vcmsa2 parameters (layers, thresholds, z-scoring) were tuned on RV11, so RV12 is the less biased comparison.
-Alignment, not counting embedding, takes 1.0 s on average (max 3.1 s) per case on 1 CPU core.
-A synthetic 100 x 300 aa family aligns in ~8 s.
+Alignment times for the current code are under [Speed](#speed).
 
 Reproduce (BAliBASE 3 from https://www.lbgi.fr/balibase/):
 ```bash
@@ -93,14 +140,19 @@ PYTHONPATH=src:benchmarks python benchmarks/compare.py BAliBASE/ mafft=mafft_out
 python benchmarks/plot_results.py results.tsv figures/   # expects mafft, old and v2 columns
 ```
 
-Notes: the ESM++ model code is pinned to a revision that works with transformers 4.57
-(`--revision`). The newest revision needs a newer transformers. All numbers above are fp32 on CPU.
+Notes: the ESM++ model code is pinned to one revision (`--revision`), which has been run with
+transformers 4.57 and 5.24. All numbers above are fp32 on CPU.
 On CUDA, embeddings are computed in bf16; this has not been benchmarked yet.
 
 
 [Project Github repo](https://github.com/clairemcwhite/vcmsa)
 
 [Colab notebook](https://colab.research.google.com/drive/1h8WcsMzi8pYr-O3jW03knt7ePcv22o-F?authuser=1#scrollTo=oVkGfduwiAkw)
+
+## vcmsa v1 (legacy)
+
+The pipeline published in the 2023 paper. It needs extra dependencies (`pip install "vcmsa[legacy]"`
+or the conda environment below) and a ProtT5 or ProtBert model.
 
 #### Authors
 Claire D. McWhite

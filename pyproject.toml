@@ -10,6 +10,13 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Claire D. McWhite" }]
 requires-python = ">=3.10"
+keywords = ["multiple sequence alignment", "protein language model", "embeddings", "bioinformatics"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.24",
     "numba>=0.57",
@@ -31,6 +38,7 @@ vcmsa2 = "vcmsa2.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/clairemcwhite/vcmsa"
+Issues = "https://github.com/clairemcwhite/vcmsa/issues"
 
 [tool.setuptools]
 script-files = ["bin/vcmsa"]

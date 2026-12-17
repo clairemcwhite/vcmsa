@@ -21,6 +21,25 @@ DEFAULT_REVISION = "36ef85d43b09001f8006774ff35ae1fa62f06a66"
 # hidden_states from ESM++ holds one entry per block (36 for large) plus the final
 # normed output, i.e. index -1 is the model output and -2 the last block pre-norm.
 DEFAULT_LAYERS = tuple(range(-20, -4))
+# Layer choice is model-specific: indices tuned on one model do not carry over to
+# another. Keys are matched against the end of the model id or path.
+# ESM++ small has 31 hidden states (0-30, 960 wide); these four score within a few
+# thousandths of its 16-layer stack 11-26 at a quarter of the storage (3,840-D).
+MODEL_DEFAULT_LAYERS = {
+    "ESMplusplus_large": DEFAULT_LAYERS,
+    "ESMplusplus_small": (8, 20, 24, 26),
+}
+
+
+def default_layers(model_name: str = DEFAULT_MODEL) -> tuple[int, ...]:
+    """Default hidden-state indices for a model id or local path."""
+    name = str(model_name).rstrip("/\\").lower()
+    for key, layers in MODEL_DEFAULT_LAYERS.items():
+        if name.endswith(key.lower()):
+            return layers
+    log.warning("no default layers known for %s: using the ESM++ large recipe %s; "
+                "pick layers for this model with --layers", model_name, list(DEFAULT_LAYERS))
+    return DEFAULT_LAYERS
 
 
 def pick_device(device: str | None = None) -> torch.device:
