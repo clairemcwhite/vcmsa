@@ -56,6 +56,13 @@ def get_args(argv=None):
                    help="diagonal smoothing half-width when picking best hits (default %(default)s)")
     a.add_argument("--no-zscore", dest="zscore", action="store_false",
                    help="don't z-score pairwise similarities when picking best hits")
+    s = a.add_mutually_exclusive_group()
+    s.add_argument("--exact", action="store_true",
+                   help="compare residues on the full embeddings. Default: fast mode, which first "
+                        "reduces wide embeddings with a fixed random sketch (see --sketch-dim)")
+    s.add_argument("--sketch-dim", type=int, default=d.sketch_dim, metavar="K",
+                   help="fast mode: sketch embeddings wider than K features down to K; -1 picks K "
+                        "from the number of residues, 0 is the same as --exact (default %(default)s)")
 
     p.add_argument("-v", "--verbose", action="count", default=0)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -108,7 +115,8 @@ def run_alignment(args, seqs, embs):
     t = time.time()
     params = Params(center=args.center, min_anchor_frac=args.min_anchor_frac,
                     match_threshold=args.match_threshold, merge_threshold=args.merge_threshold,
-                    refine_rounds=args.refine_rounds, refine=args.refine, smooth=args.smooth, zscore=args.zscore)
+                    refine_rounds=args.refine_rounds, refine=args.refine, smooth=args.smooth, zscore=args.zscore,
+                    sketch_dim=0 if args.exact else args.sketch_dim)
     rows = align(seqs, embs, params)
     log.info("aligned %d sequences into %d columns in %.1fs", len(seqs), len(rows[0]), time.time() - t)
     return rows

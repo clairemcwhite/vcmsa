@@ -233,6 +233,7 @@ def test_get_args_defaults_match_params(inputs):
     assert (a.center, a.min_anchor_frac, a.match_threshold, a.merge_threshold, a.refine, a.refine_rounds,
             a.smooth, a.zscore) == (d.center, d.min_anchor_frac, d.match_threshold, d.merge_threshold,
                                     d.refine, d.refine_rounds, d.smooth, d.zscore)
+    assert (a.exact, a.sketch_dim) == (False, d.sketch_dim)
     assert a.format == "fasta" and a.layers == list(embed.DEFAULT_LAYERS) and a.max_tokens == 8000
     assert a.model == embed.DEFAULT_MODEL and a.revision == embed.DEFAULT_REVISION
 
@@ -243,6 +244,7 @@ def test_get_args_defaults_match_params(inputs):
     ["-i", "x.fa", "-o", "y", "--refine", "bogus"],
     ["-i", "x.fa", "-o", "y", "-f", "phylip"],
     ["-i", "x.fa", "-o", "y", "--smooth", "one"],
+    ["-i", "x.fa", "-o", "y", "--exact", "--sketch-dim", "512"],
 ])
 def test_get_args_errors_exit_2(argv, capsys):
     with pytest.raises(SystemExit) as e:
@@ -272,6 +274,16 @@ def test_options_reach_params(monkeypatch, inputs):
     assert cli.run_alignment(args, ["AC", "DE"], [np.ones((2, 2))] * 2) == ["AC", "DE"]
     assert seen == [Params(center=False, min_anchor_frac=0.3, match_threshold=0.1, merge_threshold=0.4,
                            refine="free", refine_rounds=3, smooth=2, zscore=False)]
+
+
+@pytest.mark.parametrize("flags,sketch_dim", [([], Params().sketch_dim), (["--exact"], 0),
+                                              (["--sketch-dim", "512"], 512), (["--sketch-dim", "0"], 0)])
+def test_exact_and_sketch_flags_reach_params(monkeypatch, inputs, flags, sketch_dim):
+    fa, _ = inputs
+    seen = []
+    monkeypatch.setattr(cli, "align", lambda seqs, embs, params: seen.append(params) or list(seqs))
+    cli.run_alignment(cli.get_args(["-i", str(fa), "-o", "-"] + flags), ["AC", "DE"], [np.ones((2, 2))] * 2)
+    assert seen == [Params(sketch_dim=sketch_dim)]
 
 
 # ------------------------------------------------------------------ cli: main
