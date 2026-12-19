@@ -12,7 +12,7 @@ import numpy as np
 from . import __version__
 from .align import Params, align
 from .embed import DEFAULT_LAYERS, DEFAULT_MODEL, DEFAULT_REVISION
-from .consistency import column_consistency, format_column_tsv
+from .consistency import column_consistency, column_detail, format_column_tsv
 from .embed import clean_sequence
 from .io import format_clustal, format_fasta, read_alignment_fasta, read_fasta
 
@@ -26,6 +26,9 @@ def get_args(argv=None):
     p.add_argument("-f", "--format", choices=["fasta", "clustal"], default="fasta")
     p.add_argument("--scores", help="write per-column embedding consistency scores to this TSV")
     p.add_argument("--html", help="write an HTML view of the alignment coloured by consistency")
+    p.add_argument("--html-detail-max", type=int, default=4_000_000, metavar="N",
+                   help="--html: embed the per-column pairwise matrices / per-residue column profiles "
+                        "only if each has at most N values (default %(default)s; 0 leaves them out)")
     p.add_argument("--aligned", action="store_true",
                    help="input is already aligned (e.g. from MAFFT): only score it (--scores / --html)")
 
@@ -129,7 +132,9 @@ def write_outputs(args, names, rows, embs):
 
             title = os.path.basename(args.out if args.out and args.out != "-" else args.fasta)
             with open(args.html, "w") as f:
-                f.write(alignment_html(names, rows, residue, column, count, title))
+                f.write(alignment_html(names, rows, residue, column, count, title,
+                                       detail=column_detail(rows, embs, center=args.center,
+                                                            max_values=args.html_detail_max)))
 
 
 if __name__ == "__main__":

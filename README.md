@@ -37,6 +37,10 @@ vcmsa2 -i mafft.fasta --aligned --emb-in in.emb.npz --scores mafft.scores.tsv --
   each column's score. Hovering shows the values. The **relative** scale bins by the
   alignment's own quantiles, to find weak columns. The **absolute** scale uses fixed cosine
   bins, to compare alignments.
+  Clicking a column opens an inspector: every residue in it with its score and the other
+  column it fits best (residues that score higher elsewhere are underlined in the alignment),
+  and the column's pairwise cosine matrix. Clicking a residue adds a track of its mean cosine
+  to every column. The matrices and tracks are left out above `--html-detail-max` values.
 
 How it works:
 

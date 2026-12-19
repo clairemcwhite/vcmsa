@@ -381,3 +381,72 @@ def test_python_dash_m_runs_the_cli(monkeypatch, capsys):
         runpy.run_module("vcmsa2", run_name="__main__")
     assert e.value.code == 0
     assert capsys.readouterr().out.strip() == f"vcmsa2 {vcmsa2.__version__}"
+
+
+# ------------------------------------------------------------------ column inspector detail
+
+def _detail_inputs():
+    rng = np.random.default_rng(0)
+    rows = ["AC-D", "ACED", "-CE-"]
+    embs = [rng.normal(size=(sum(ch != "-" for ch in r), 8)).astype(np.float32) for r in rows]
+    return rows, embs
+
+
+def test_column_detail_matches_consistency_and_brute_force():
+    from vcmsa2.align import prepare
+    from vcmsa2.consistency import column_detail
+
+    rows, embs = _detail_inputs()
+    residue, column, count = column_consistency(rows, embs)
+    d = column_detail(rows, embs)
+    X, offsets = prepare(embs, True)
+    idx = residue_index(rows, offsets)
+    deq = lambda q: q / 127.5 - 1
+
+    # profile: mean cosine of every residue to every column, leaving itself out of its own
+    prof = deq(d["profile"].astype(float))
+    assert prof.shape == (len(X), 4)
+    for s in range(3):
+        for c in range(4):
+            if idx[s, c] < 0:
+                assert d["alt_col"][s, c] == -1 and np.isnan(d["alt_score"][s, c])
+                continue
+            want = np.array([np.mean([X[idx[s, c]] @ X[j] for j in idx[:, k] if j >= 0 and j != idx[s, c]])
+                             for k in range(4)])
+            np.testing.assert_allclose(prof[idx[s, c]], want, atol=0.005)
+            np.testing.assert_allclose(prof[idx[s, c], c], residue[s, c], atol=0.005)
+            other = np.where(np.arange(4) == c, -np.inf, want)
+            assert d["alt_col"][s, c] == other.argmax()
+            np.testing.assert_allclose(d["alt_score"][s, c], other.max(), atol=1e-5)
+
+    # pair: the k x k cosine matrix of each column with >= 2 residues, in column order
+    o = 0
+    for c in range(4):
+        m = idx[idx[:, c] >= 0, c]
+        np.testing.assert_allclose(deq(d["pair"][o:o + len(m) ** 2].astype(float)).reshape(len(m), len(m)),
+                                   X[m] @ X[m].T, atol=0.005)
+        o += len(m) ** 2
+    assert o == len(d["pair"])
+
+
+def test_column_detail_budget_drops_bulk_arrays_only():
+    from vcmsa2.consistency import column_detail
+
+    rows, embs = _detail_inputs()
+    d = column_detail(rows, embs, max_values=0)
+    assert d["pair"] is None and d["profile"] is None
+    assert (d["alt_col"] >= 0).sum() == sum(len(e) for e in embs)
+
+
+def test_alignment_html_embeds_detail():
+    import base64
+    from vcmsa2.consistency import column_detail
+
+    rows, embs = _detail_inputs()
+    residue, column, count = column_consistency(rows, embs)
+    detail = column_detail(rows, embs)
+    d = _data(alignment_html(["a", "b", "c"], rows, residue, column, count, detail=detail))
+    assert base64.b64decode(d["pair"]) == detail["pair"].tobytes()
+    assert base64.b64decode(d["profile"]) == detail["profile"].tobytes()
+    assert d["alt"]["col"][0] == [int(c) if c >= 0 else None for c in detail["alt_col"][0]]
+    assert d["alt"]["score"][2][0] is None
