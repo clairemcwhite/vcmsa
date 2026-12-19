@@ -1440,8 +1440,13 @@ def graph_from_hits_noncrossing(rbh_list, directed = False, wmnc=False):
     G = igraph.Graph.Bipartite(types=types,edges=edges)
 
 
-    weights = [x[2] for x in rbh_list]
-    G.es['weight'] = weights[::-1]
+    weight_lookup = {}
+    for _f, _s, _sc in rbh_list:
+        weight_lookup[frozenset((str(_f), str(_s)))] = _sc
+    def _edge_weights(edge_list):
+        return [weight_lookup[frozenset((str(names[i]), str(names[j])))]
+                for i, j in edge_list]
+    G.es['weight'] = _edge_weights(edges)
     G.vs['name'] = names
     if G.vcount() != 0:
         if wmnc:
@@ -1467,7 +1472,7 @@ def graph_from_hits_noncrossing(rbh_list, directed = False, wmnc=False):
             final_edges = [final_edges]
  
         final_G = igraph.Graph.Bipartite(types=types,edges=final_edges)
-        final_G.es['weight'] = weights[::-1]
+        final_G.es['weight'] = _edge_weights(final_edges)
         final_G.vs['name'] = names
         return(final_G)
     else: 
@@ -1601,6 +1606,20 @@ def edge_selection_weighted(G,k_list,soln = [],soln_found = False):
         soln_found = True
         return (all_soln, soln_found)
 
+    entries = [(e.tuple, e["L"], e["weight"]) for e in G.es]
+    cur = max(entries, key = lambda x: x[1])
+    chain = [cur[0]]
+    while True:
+        target = cur[1] - cur[2]
+        nxt = next((c for c in entries
+                    if abs(c[1] - target) <= 1e-9
+                    and not_crossing_tuple(c[0], cur[0])), None)
+        if nxt is None:
+            break
+        chain.append(nxt[0])
+        cur = nxt
+    return (chain[::-1], True)
+
     k_max = max(k_list)
     k_list_next = [k for k in k_list if k != k_max]
     maxes = [e for e in G.es if e["L"] ==k_max]
@@ -1694,61 +1713,17 @@ def edge_selection(G,k,soln = [],soln_found = False):
         #print(k)
         soln_found = True
         return (all_soln, soln_found)
-    elif len(maxes)==1 or k==1:
-        #print(maxes)
-        #print("len(maxes)==1 and k==1")
-        edge = maxes[0].tuple
-        if soln == None:
-            #print("soln == None")
+    else:
+        edge = next((e.tuple for e in maxes
+                     if soln == [] or all(not_crossing_tuple(e.tuple, se) for se in soln)),
+                    None)
+        if soln == None or edge is None:
+            soln_found = True
             return (all_soln, soln_found)
-        elif soln == [] or [not_crossing_tuple(edge, soln_edge) for soln_edge in soln]:
-            #print("soln == [] or [not_crossing_tuple(edge, soln_edge) for soln_edge in soln]")
+        else:
             new_soln = soln + [edge]
-            #print(k)
             all_soln, soln_found = edge_selection(G, k-1, new_soln, soln_found)
             return (all_soln, soln_found)
-        else:
-            return (all_soln, soln_found)
-    else:
-        ##print("in else")
-        #there are multiple maxes
-        #poss_next = [e for e in G.es if e["L"] == k-1]
-        for max in maxes:
-            #checks that all of the edges in the existing solution don't cross the new max
-            if all(not_crossing_tuple(soln_edge,max.tuple) for soln_edge in soln):
-                ##print("all before adding:")
-                ##print(all_soln)
-                ##print("printing max: \n", max.tuple)
-                new_soln = all_soln+ [max.tuple]
-                ##print("printing new_soln: \n", new_soln)
-                #print("going to new iteration")
-                #print(k)
-                #print("in the else")
-                to_add, soln_found = edge_selection(G, k-1, new_soln, soln_found)
-                #print("back")
-                #print(len(to_add))
-                ##print(to_add)
-                
-                solns = solns + [to_add]
-        #print("returning solns")
-        #print(solns)
-        if len(solns) == 1:
-            soln_found = True
-            [final] = solns
-            #print("coming from if, there is one solution")
-            #print(final)
-            soln_found = True
-            return(final, soln_found)
-        else:
-            #print("coming from else, there are multiple solutions")
-            #if solns[0] == solns[1]:
-                #print("they're the same soln")
-            #print("these are the solns: \n", solns)
-            #print("this is full soln list: \n", solns)
-            best = find_best(G,solns)
-            # [final] = best
-            soln_found = True
-            return(best, soln_found)
 
 def find_best(G, solns):
     scores = []
