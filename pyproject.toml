@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vcmsa"
+dynamic = ["version"]
+description = "Vector-clustering multiple sequence alignment with protein language model embeddings"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Claire D. McWhite" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "numba>=0.57",
+    "python-igraph>=0.10",
+    "torch>=2.0",
+    "transformers>=4.40",
+    "einops",
+    "networkx",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+# Dependencies of the original (v1) pipeline in src/vcmsa and bin/vcmsa
+legacy = ["faiss-cpu", "biopython", "scikit-learn", "pandas", "matplotlib", "sentencepiece"]
+test = ["pytest"]
+
+[project.scripts]
+vcmsa2 = "vcmsa2.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/clairemcwhite/vcmsa"
+
+[tool.setuptools]
+script-files = ["bin/vcmsa"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "vcmsa2.__version__" }

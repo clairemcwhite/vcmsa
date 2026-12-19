@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+*.egg-info/
+build/
+dist/
+alignment_files_*/
