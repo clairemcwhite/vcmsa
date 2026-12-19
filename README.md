@@ -20,7 +20,14 @@ pip install .            # installs the `vcmsa2` command
 vcmsa2 -i example_files/LDLa.vie.20seqs.fasta -o LDLa.aln            # FASTA output
 vcmsa2 -i in.fasta -o out.aln -f clustal --emb-out in.emb.npz         # also cache embeddings
 vcmsa2 -i in.fasta -o out.aln --emb-in in.emb.npz                     # re-align without the model
+vcmsa2 -i in.fasta -o out.aln --exact                                 # full embeddings, no sketch
 ```
+
+By default vcmsa2 runs in fast mode: embeddings wider than 1152 features (the default layers
+give 18432) are reduced by a fixed signed count sketch before residues are compared, to 1152
+features up to 2000 residues and fewer beyond that (never below 384). The sketch is seeded, so
+results are reproducible. `--exact` compares the full embeddings instead, and `--sketch-dim K`
+sets the sketch width by hand.
 
 Column consistency scores and a coloured alignment view:
 
@@ -37,6 +44,10 @@ vcmsa2 -i mafft.fasta --aligned --emb-in in.emb.npz --scores mafft.scores.tsv --
   each column's score. Hovering shows the values. The **relative** scale bins by the
   alignment's own quantiles, to find weak columns. The **absolute** scale uses fixed cosine
   bins, to compare alignments.
+  Clicking a column opens an inspector: every residue in it with its score and the other
+  column it fits best (residues that score higher elsewhere are underlined in the alignment),
+  and the column's pairwise cosine matrix. Clicking a residue adds a track of its mean cosine
+  to every column. The matrices and tracks are left out above `--html-detail-max` values.
 
 How it works:
 
