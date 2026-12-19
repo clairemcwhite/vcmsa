@@ -95,6 +95,11 @@ class AA:
     def __repr__(self):
         return str(self)
 
+    # Hash on the residue's fixed identity rather than its memory address, so that sets and
+    # dicts of AAs iterate in the same order on every run. Equality is left as object identity.
+    def __hash__(self):
+        return hash((self.seqnum, self.seqpos))
+
 
 class Alignment:
     def __init__(self, alignment, seqnames = []):
